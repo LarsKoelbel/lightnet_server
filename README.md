@@ -13,6 +13,7 @@ over the venue wifi, and a web UI on `http://10.0.0.2`.
 | Gateway / metering | UI preview only (settings and per-device "internet" flag are saved) |
 | Ethernet (eth0 address via NetworkManager, with rollback) | done |
 | WiFi (scan, connect, saved networks via NetworkManager) | done |
+| Software update from git (check, install, restart) | done |
 
 ## Running
 
@@ -47,8 +48,8 @@ config/secret_key    session signing key
 Requires a current Raspberry Pi OS (Lite is enough), which uses NetworkManager.
 
 ```sh
-sudo apt update && sudo apt install -y python3-flask
-sudo cp -r . /opt/lightnet
+sudo apt update && sudo apt install -y git python3-flask
+sudo git clone https://github.com/<you>/<repo>.git /opt/lightnet
 sudo cp /opt/lightnet/deploy/lightnet.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now lightnet
@@ -79,6 +80,22 @@ Check these on the Pi:
   NetworkManager and lightnet never stores or logs them. Captive-portal and enterprise (username)
   networks can't be used. The country setting is applied with `raspi-config` (or `iw`).
 * lightnet checks internet reachability every 20 s and shows it on the dashboard and the WiFi page.
+
+## Software update
+
+The install folder is a `git clone`. Settings → Software update can check the repository for new
+commits on the branch (default `master`) and install them:
+
+1. fetch the branch from the configured URL (empty = the clone's `origin`)
+2. `git reset --hard` to the new commit (local edits to tracked files are overwritten; `config/` is
+   gitignored and kept)
+3. test-import the new code in a separate Python process; if that fails, go back to the previous
+   commit and keep running
+4. restart lightnet (the process re-executes itself, so systemd keeps the same service)
+
+The automatic check (every 6 h) only reports updates and never installs them. For private
+repositories, enter a GitHub token with read access. It's sent as an HTTP header and never written
+into the git config. New system packages (apt) still have to be installed by hand.
 
 ## DHCP behaviour
 

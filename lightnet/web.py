@@ -17,10 +17,12 @@ from .dhcp.server import DhcpLogic, free_addresses
 from .events import events
 from .nm import NmError
 from .runtime import Runtime
+from .updater import UpdateError
 from .wifi import WifiError
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
+TOKEN_MASK = "********"
 LOGIN_MAX_FAILS = 5
 LOGIN_LOCK_SECONDS = 60
 
@@ -110,6 +112,16 @@ def create_app(rt: Runtime) -> Flask:
     def on_missing(e):
         return err("not found", 404)
 
+    @app.errorhandler(UpdateError)
+    def on_update(e):
+        return err(str(e), 400)
+
+    def masked(settings):
+        """Never send secrets to the browser."""
+        if "update" in settings and settings["update"].get("token"):
+            settings = dict(settings, update=dict(settings["update"], token=TOKEN_MASK))
+        return settings
+
     @app.errorhandler(WifiError)
     def on_wifi(e):
         return err(str(e), 400)
@@ -177,11 +189,13 @@ def create_app(rt: Runtime) -> Flask:
     @app.get("/api/settings")
     def get_settings():
         cfg = rt.store.get()
-        return jsonify({s: cfg[s] for s in SECTIONS})
+        return jsonify(masked({s: cfg[s] for s in SECTIONS}))
 
     @app.put("/api/settings")
     def put_settings():
         data = dict(body())
+        if isinstance(data.get("update"), dict) and data["update"].get("token") == TOKEN_MASK:
+            data["update"] = {k: v for k, v in data["update"].items() if k != "token"}
         network = data.pop("network", None)
         if network is not None:
             rt.lan.apply(network)  # with rollback protection in live mode
@@ -191,7 +205,7 @@ def create_app(rt: Runtime) -> Flask:
             result = {s: rt.store.section(s) for s in SECTIONS}
         if "web" in data:
             session["pin_rev"] = _pin_rev()  # keep the session that changed the PIN
-        return jsonify(result)
+        return jsonify(masked(result))
 
     # -- ethernet --------------------------------------------------------------
     @app.get("/api/network")
@@ -260,6 +274,19 @@ def create_app(rt: Runtime) -> Flask:
         if rt.live:
             rt.uplink.check_now()
         return jsonify(rt.uplink.status() if rt.live else None)
+
+    # -- software update -------------------------------------------------------
+    @app.get("/api/update")
+    def update_status():
+        return jsonify(rt.updater.status())
+
+    @app.post("/api/update/check")
+    def update_check():
+        return jsonify(job=rt.updater.check())
+
+    @app.post("/api/update/install")
+    def update_install():
+        return jsonify(job=rt.updater.install())
 
     # -- devices ---------------------------------------------------------------
     def device_view(dev, cfg, leases):

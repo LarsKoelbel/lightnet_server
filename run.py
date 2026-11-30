@@ -40,7 +40,8 @@ def main():
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
     config_only = args.config_only or not sys.platform.startswith("linux")
-    rt = Runtime(args.config_dir, config_only)
+    rt = Runtime(args.config_dir, config_only, install_dir=HERE)
+    restart_requested = []
     rt.start()
     app = create_app(rt)
 
@@ -63,6 +64,14 @@ def main():
     def shutdown(*_):
         raise KeyboardInterrupt
 
+    def restart():
+        """Called by the updater: stop the web server; main() then re-executes itself."""
+        restart_requested.append(True)
+        import threading
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    rt.updater.restart = restart
+
     signal.signal(signal.SIGTERM, shutdown)
     events.add("web", "web UI on http://%s:%d (%s mode)" % (host, port, rt.mode))
     try:
@@ -73,6 +82,10 @@ def main():
         events.add("system", "shutting down")
         server.server_close()
         rt.stop()
+    if restart_requested:
+        events.add("system", "restarting")
+        logging.shutdown()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 if __name__ == "__main__":

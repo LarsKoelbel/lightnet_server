@@ -14,6 +14,7 @@ import glob
 import ipaddress
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -76,10 +77,16 @@ DEFAULT_CONFIG = {
     "wifi": {
         "country": "DE",
     },
+    "update": {
+        "repo_url": "",                 # empty = the 'origin' remote of the installed clone
+        "branch": "master",
+        "token": "",                    # optional GitHub token for private repositories
+        "auto_check": True,             # check for updates every few hours
+    },
     "devices": [],
 }
 
-SECTIONS = ("network", "web", "dhcp", "dns", "gateway", "wifi")
+SECTIONS = ("network", "web", "dhcp", "dns", "gateway", "wifi", "update")
 
 DEVICE_FIELDS = (
     "id", "mac", "ip", "own_name", "internal_name", "hostname", "gateway",
@@ -258,6 +265,19 @@ def validate_section(name: str, data: dict) -> dict:
         if len(c) != 2 or not c.isalpha():
             raise ValidationError("wifi country must be a 2-letter code (e.g. DE)")
         d["country"] = c
+
+    elif name == "update":
+        from .updater import normalize_repo_url
+        try:
+            d["repo_url"] = normalize_repo_url(_str(d["repo_url"], p + "repo_url"))
+        except ValueError as e:
+            raise ValidationError(str(e))
+        branch = _str(d["branch"], p + "branch", 100) or "master"
+        if not re.match(r"^[A-Za-z0-9._/-]+$", branch) or ".." in branch or branch.startswith("-"):
+            raise ValidationError("invalid branch name %r" % branch)
+        d["branch"] = branch
+        d["token"] = _str(d["token"], p + "token", 300)
+        d["auto_check"] = _bool(d["auto_check"], p + "auto_check")
 
     return d
 

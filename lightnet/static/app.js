@@ -148,9 +148,10 @@ function renderChrome() {
   const st = S.status;
   if (!st) return;
   const live = st.mode === "live";
-  $("#mode-badge").innerHTML = live
+  setHTML($("#mode-badge"), (live
     ? '<span class="badge ok">● live</span>'
-    : '<span class="badge warn">● config-only</span>';
+    : '<span class="badge warn">● config-only</span>')
+    + `<div class="muted small" style="margin-top:6px">v${esc(st.version)}${st.update && st.update.local ? " · " + esc(st.update.local) : ""}</div>`);
   let html = live ? "" :
     `<div class="banner warn"><b>Config-only mode.</b> Every change is saved to
      <code>${esc(st.config_dir)}</code>, but DHCP, DNS, the gateway and the network settings are not
@@ -161,6 +162,9 @@ function renderChrome() {
       this page, otherwise the previous settings (${esc(p.old_ip)}) are restored in <b>${p.seconds_left} s</b>.</span>
       <span class="spacer"></span><button class="btn primary small" data-net="confirm">Keep new settings</button>
       <button class="btn small" data-net="revert">Revert now</button></div>`;
+  }
+  if (st.update && st.update.available && S.page !== PAGES.settings) {
+    html += `<div class="banner info">A software update is available. <a href="#/settings">Settings → Software update</a></div>`;
   }
   setHTML($("#banner"), html);
 }
@@ -253,6 +257,12 @@ const FIELDS = {
     { k: "session_hours", label: "Stay logged in", type: "int", help: "Hours." },
     { k: "allow_wan_access", label: "Access from venue wifi", type: "bool", text: "allow the web UI on the internet interface", help: "Off: the UI is only reachable from the lighting network." },
   ],
+  update: [
+    { k: "repo_url", label: "Repository URL", type: "text", help: "e.g. https://github.com/you/lightnet or you/lightnet. Empty = the repository this installation was cloned from." },
+    { k: "branch", label: "Branch", type: "text" },
+    { k: "token", label: "Access token", type: "secret", help: "Only needed for private repositories (GitHub token with read access). Stored in the config file." },
+    { k: "auto_check", label: "Automatic check", type: "bool", text: "check for updates every 6 hours (never installs automatically)" },
+  ],
 };
 
 function fieldInput(sec, f, v) {
@@ -268,6 +278,8 @@ function fieldInput(sec, f, v) {
       return `<input id="${id}" value="${esc((v || []).join(", "))}">`;
     case "int":
       return `<input id="${id}" type="number" value="${esc(v)}">`;
+    case "secret":
+      return `<input id="${id}" type="password" autocomplete="new-password" value="${esc(v)}" placeholder="not set">`;
     case "ranges":
       return `<div id="${id}" class="ranges">${(v || []).map(rangeRow).join("")}
         <button type="button" class="btn small" data-add-range="${id}">+ add range</button></div>`;
@@ -949,6 +961,13 @@ PAGES.settings = {
       <div class="grid">
         <div class="card wide"><h2>DHCP</h2>${sectionForm("dhcp", st.dhcp)}</div>
         <div class="card wide"><h2>Web interface</h2>${sectionForm("web", st.web)}</div>
+        <div class="card wide"><h2>Software update</h2>
+          <div id="upd-status"></div>
+          <div class="form-actions"><button class="btn" id="upd-check">Check for updates</button>
+            <button class="btn primary" id="upd-install">Install update &amp; restart</button></div>
+          <div id="upd-job" style="margin-top:12px"></div>
+          <h3>Source</h3>${sectionForm("update", st.update)}
+        </div>
         <div class="card wide"><h2>Configuration file</h2>
           <div class="kv" style="margin-bottom:12px"><span>Location</span><span class="mono">${esc(S.status.config_dir)}</span></div>
           <div class="row">
@@ -986,6 +1005,74 @@ PAGES.settings = {
       try { await api("POST", `/api/backups/${encodeURIComponent(b.dataset.restore)}/restore`); toast("Restored", "ok"); this.enter(); }
       catch (err) { toast(err.message, "error"); }
     });
+    $("#upd-check").onclick = () => this.updAct("check");
+    $("#upd-install").onclick = () => {
+      const u = this.upd;
+      const n = u && u.commits ? u.commits.length : 0;
+      if (!confirm(`Install the update${n ? ` (${n} new commit${n > 1 ? "s" : ""})` : ""} and restart lightnet?\n\n`
+        + "DHCP and the web UI are unavailable for a few seconds. Leases are kept.")) return;
+      this.updAct("install");
+    };
+    await this.refresh();
+  },
+  upd: null,
+  restarting: false,
+  async updAct(what) {
+    try { await api("POST", "/api/update/" + what); }
+    catch (err) { toast(err.message, "error"); }
+    await this.refresh();
+  },
+  async refresh() {
+    if (!$("#upd-status") || this.restarting) return;
+    const u = this.upd = await api("GET", "/api/update");
+    const short = (sha) => sha ? esc(sha.slice(0, 7)) : "—";
+    const running = u.job && u.job.state === "running";
+    let avail = '<span class="muted">not checked yet</span>';
+    if (u.available === true) avail = '<span class="badge warn">update available</span>';
+    if (u.available === false) avail = '<span class="badge ok">up to date</span>';
+    setHTML($("#upd-status"), `<div class="kv">
+      <span>Installed</span><span>v${esc(S.status.version)} · <span class="mono">${short(u.local && u.local.sha)}</span>
+        ${u.local ? `<span class="muted small">${esc(u.local.subject)} (${fmtTime(u.local.time)})</span>` : ""}</span>
+      <span>Repository</span><span class="mono">${esc(u.repo_url || "not configured")} <span class="muted">(${esc(u.branch)})</span></span>
+      <span>Status</span><span>${avail} ${u.checked_at ? `<span class="muted small">checked ${ago(u.checked_at)}</span>` : ""}</span>
+    </div>
+    ${!u.git ? '<div class="error-text small" style="margin-top:8px">git is not installed on this machine (sudo apt install git).</div>' : ""}
+    ${u.git && !u.is_repo ? `<div class="lvl-warn small" style="margin-top:8px">${esc(u.install_dir)} is not a git clone, so updates cannot be installed. Reinstall with git clone (see README).</div>` : ""}
+    ${!u.live ? '<div class="muted small" style="margin-top:8px">Config-only mode: you can check for updates, but they are only installed on the Pi.</div>' : ""}
+    ${u.error && !running ? `<div class="error-text small" style="margin-top:8px">${esc(u.error)}</div>` : ""}
+    ${u.commits && u.commits.length ? `<h3>New commits</h3><div class="table-wrap"><table><tbody>
+      ${u.commits.map((c) => `<tr><td class="mono small">${short(c.sha)}</td><td>${esc(c.subject)}</td>
+        <td class="muted small">${esc(c.author)}</td><td class="muted small">${fmtTime(c.time)}</td></tr>`).join("")}
+      </tbody></table></div>` : ""}`);
+    $("#upd-check").disabled = running || !u.git;
+    $("#upd-install").disabled = running || !u.live || !u.is_repo || u.available === false;
+    const j = u.job;
+    setHTML($("#upd-job"), !j ? "" : `<div class="${j.state === "error" ? "error-text" : j.state === "running" ? "lvl-warn" : "muted"} small">
+      ${j.state === "running" ? (j.kind === "install" ? "Installing…" : "Checking…") : esc(j.message)}</div>
+      ${j.log.length ? `<div class="mono small muted" style="margin-top:6px">${j.log.map(esc).join("<br>")}</div>` : ""}`);
+    if (j && j.state === "restarting") this.waitForRestart();
+  },
+  waitForRestart() {
+    if (this.restarting) return;
+    this.restarting = true;
+    stopPolling();
+    openModal(`<div class="modal-head"><h2>Restarting…</h2></div>
+      <p>lightnet is restarting with the new version. This page reloads automatically.</p>
+      <p class="muted small" id="rs-info">waiting for the server…</p>`);
+    const started = Date.now();
+    const poll = async () => {
+      if (Date.now() - started > 4000) {
+        try {
+          const r = await fetch("/api/session", { cache: "no-store" });
+          if (r.ok) { location.reload(); return; }
+        } catch (e) { /* still down */ }
+      }
+      const info = $("#rs-info");
+      if (info) info.textContent = `waiting for the server… ${Math.round((Date.now() - started) / 1000)} s`;
+      if (Date.now() - started > 120000 && info) info.textContent = "The server did not come back within 2 minutes. Check it with: journalctl -u lightnet";
+      setTimeout(poll, 2000);
+    };
+    poll();
   },
 };
 
@@ -997,7 +1084,7 @@ PAGES.log = {
       <div class="toolbar">
         <input class="search" id="log-q" placeholder="Filter…" value="${esc(f.q)}">
         <select id="log-src" style="width:auto"><option value="">all sources</option>
-          ${["system", "config", "devices", "dhcp", "network", "wifi", "uplink", "web"].map((s) => `<option ${f.source === s ? "selected" : ""}>${s}</option>`).join("")}</select>
+          ${["system", "config", "devices", "dhcp", "network", "wifi", "uplink", "update", "web"].map((s) => `<option ${f.source === s ? "selected" : ""}>${s}</option>`).join("")}</select>
         <label class="row small"><input type="checkbox" id="log-debug" ${f.debug ? "checked" : ""}> show offers &amp; renewals</label>
         <span class="spacer"></span><span class="muted small">since server start, newest first</span>
       </div>

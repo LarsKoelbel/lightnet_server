@@ -17,13 +17,15 @@ from .dhcp.server import DhcpService, pool_stats
 from .events import events
 from .lan import LanManager
 from .nm import Nmcli
+from .updater import Updater
 from .wifi import UplinkMonitor, WifiManager
 
 LIVE, CONFIG_ONLY = "live", "config-only"
 
 
 class Runtime:
-    def __init__(self, config_dir: str, config_only: bool, nm: Nmcli | None = None):
+    def __init__(self, config_dir: str, config_only: bool, nm: Nmcli | None = None,
+                 install_dir: str | None = None):
         self.mode = CONFIG_ONLY if config_only else LIVE
         self.config_dir = os.path.abspath(config_dir)
         self.store = ConfigStore(self.config_dir)
@@ -33,6 +35,8 @@ class Runtime:
         self.lan = LanManager(self.store, self.nm, self.live)
         self.wifi = WifiManager(self.store, self.nm, self.live)
         self.uplink = UplinkMonitor()
+        default_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.updater = Updater(self.store, install_dir or default_dir, self.live)
         self.started_at = time.time()
 
     @property
@@ -53,6 +57,7 @@ class Runtime:
                        "cannot be applied", "warn")
         self.lan.ensure()
         self.uplink.start()
+        self.updater.start_auto_check()
         self.leases.load()
         if self.store.section("dhcp")["enabled"]:
             self.dhcp.start()
@@ -60,6 +65,7 @@ class Runtime:
             events.add("dhcp", "DHCP server is disabled in the settings")
 
     def stop(self):
+        self.updater.stop()
         if self.live:
             self.uplink.stop()
             self.dhcp.stop()
@@ -137,6 +143,8 @@ class Runtime:
             "interfaces": self.interfaces(),
             "uplink": self.uplink.status() if self.live else None,
             "network_pending": self.lan.pending(),
+            "update": {"available": self.updater.result["available"],
+                       "local": (self.updater.local_version() or {}).get("sha", "")[:7]},
             "devices": len(cfg["devices"]),
             "pool": pool_stats(cfg),
             "conflicts": self.leases.conflict_list(),
