@@ -12,7 +12,7 @@ import time
 from flask import Flask, Response, jsonify, request, send_from_directory, session
 
 from . import netutil
-from .config import SECTIONS, ValidationError
+from .config import GROUP_COLORS, SECTIONS, ValidationError
 from .dhcp.server import DhcpLogic, free_addresses
 from .events import events
 from .nm import NmError
@@ -410,6 +410,29 @@ def create_app(rt: Runtime) -> Flask:
     def delete_device(dev_id):
         dev = rt.store.delete_device(dev_id)
         rt.leases.forget(dev["mac"])
+        return jsonify(ok=True)
+
+    # -- groups ----------------------------------------------------------------
+    @app.get("/api/groups")
+    def list_groups():
+        return jsonify(groups=rt.store.groups(), colors=list(GROUP_COLORS))
+
+    @app.post("/api/groups")
+    def add_group():
+        return jsonify(rt.store.add_group(body())), 201
+
+    @app.put("/api/groups/<group_id>")
+    def update_group(group_id):
+        return jsonify(rt.store.update_group(group_id, body()))
+
+    @app.delete("/api/groups/<group_id>")
+    def delete_group(group_id):
+        rt.store.delete_group(group_id)
+        return jsonify(ok=True)
+
+    @app.post("/api/groups/order")
+    def order_groups():
+        rt.store.order_groups(list(body().get("ids") or []))
         return jsonify(ok=True)
 
     @app.post("/api/devices/bulk")

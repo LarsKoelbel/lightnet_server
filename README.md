@@ -140,6 +140,15 @@ The automatic check (every 6 h) only reports updates and never installs them. Fo
 repositories, enter a GitHub token with read access. It's sent as an HTTP header and never written
 into the git config. New system packages (apt) still have to be installed by hand.
 
+## Device groups
+
+Devices can be organised in groups (e.g. FOH, lights, video). Each device is in at most one group;
+tags stay available for labels that cut across groups. The devices page shows each group as a
+collapsible section with counts. To move devices, use the group field in the device editor,
+select devices and use "Move to group", or drag rows onto a group header. "Manage groups" creates,
+renames, recolours, reorders and deletes groups. Deleting a group keeps its devices; they become
+ungrouped. "show groups" switches to a flat list, where each device shows its group as a chip.
+
 ## DHCP behaviour
 
 * An unknown device gets the next free pool address and is saved as a device, so the same MAC

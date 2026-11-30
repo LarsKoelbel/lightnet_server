@@ -90,15 +90,19 @@ DEFAULT_CONFIG = {
         "token": "",                    # optional GitHub token for private repositories
         "auto_check": True,             # check for updates every few hours
     },
+    "groups": [],                       # [{"id", "name", "color"}] in display order
     "devices": [],
 }
+
+# colours offered in the UI (any #rrggbb is accepted)
+GROUP_COLORS = ("#f5a524", "#f2555a", "#3ccf7a", "#5aa9f2", "#a78bfa", "#f472b6", "#2dd4bf", "#8b93a3")
 
 SECTIONS = ("network", "web", "dhcp", "dns", "gateway", "wifi", "update")
 
 DEVICE_FIELDS = (
     "id", "mac", "ip", "own_name", "internal_name", "hostname", "gateway",
     "dns_servers", "lease_time", "allow_internet", "dhcp_enabled", "note",
-    "tags", "created", "source",
+    "tags", "group", "created", "source",
 )
 
 
@@ -404,7 +408,27 @@ def validate_device(data: dict, cfg: dict, existing_id: str | None = None) -> tu
         if t and t not in clean:
             clean.append(t)
     dev["tags"] = clean
+    group = _str(field("group", "") or "", "group", 32)
+    if group and group not in {g["id"] for g in cfg.get("groups", [])}:
+        raise ValidationError("unknown group %r" % group)
+    dev["group"] = group
     return {k: dev[k] for k in DEVICE_FIELDS}, warnings
+
+
+def validate_group(data: dict, cfg: dict, existing_id: str | None = None) -> dict:
+    if not isinstance(data, dict):
+        raise ValidationError("group must be an object")
+    old = next((g for g in cfg.get("groups", []) if g["id"] == existing_id), None) or {}
+    name = _str(data.get("name", old.get("name", "")), "group name", 40)
+    if not name:
+        raise ValidationError("group name must not be empty")
+    for g in cfg.get("groups", []):
+        if g["id"] != existing_id and g["name"].lower() == name.lower():
+            raise ValidationError("a group named %r already exists" % name)
+    color = _str(data.get("color", old.get("color", GROUP_COLORS[0])), "group color", 7).lower()
+    if not re.match(r"^#[0-9a-f]{6}$", color):
+        raise ValidationError("group colour must look like #rrggbb")
+    return {"id": old.get("id") or uuid.uuid4().hex[:8], "name": name, "color": color}
 
 
 def _label(dev):
@@ -427,6 +451,16 @@ def validate_config(data: dict) -> dict:
         # drop settings from older versions that no longer exist
         known = {k: v for k, v in data[s].items() if k in DEFAULT_CONFIG[s]}
         cfg[s] = validate_section(s, known)
+    cfg["groups"] = []
+    if not isinstance(data["groups"], list):
+        raise ValidationError("groups must be a list")
+    for g in data["groups"]:
+        grp = validate_group(g, cfg)
+        if isinstance(g, dict) and g.get("id"):
+            grp["id"] = str(g["id"])[:32]
+        if any(x["id"] == grp["id"] for x in cfg["groups"]):
+            raise ValidationError("duplicate group id %r" % grp["id"])
+        cfg["groups"].append(grp)
     cfg["devices"] = []
     if not isinstance(data["devices"], list):
         raise ValidationError("devices must be a list")
@@ -643,6 +677,57 @@ class ConfigStore:
                     self._write(backup=False)
                     return True
         return False
+
+    # -- groups ------------------------------------------------------------
+    def groups(self) -> list:
+        with self._lock:
+            return copy.deepcopy(self._cfg["groups"])
+
+    def add_group(self, data):
+        with self._lock:
+            grp = validate_group(data, self._cfg)
+            self._cfg["groups"].append(grp)
+            self._write()
+        events.add("devices", "group %s created" % grp["name"])
+        self._notify({"groups"})
+        return copy.deepcopy(grp)
+
+    def update_group(self, group_id, data):
+        with self._lock:
+            idx = next((i for i, g in enumerate(self._cfg["groups"]) if g["id"] == group_id), None)
+            if idx is None:
+                raise KeyError(group_id)
+            grp = validate_group(data, self._cfg, existing_id=group_id)
+            self._cfg["groups"][idx] = grp
+            self._write()
+        self._notify({"groups"})
+        return copy.deepcopy(grp)
+
+    def delete_group(self, group_id):
+        """Delete a group; its devices become ungrouped."""
+        with self._lock:
+            idx = next((i for i, g in enumerate(self._cfg["groups"]) if g["id"] == group_id), None)
+            if idx is None:
+                raise KeyError(group_id)
+            grp = self._cfg["groups"].pop(idx)
+            moved = 0
+            for d in self._cfg["devices"]:
+                if d["group"] == group_id:
+                    d["group"] = ""
+                    moved += 1
+            self._write()
+        events.add("devices", "group %s deleted (%d devices ungrouped)" % (grp["name"], moved))
+        self._notify({"groups", "devices"})
+        return grp
+
+    def order_groups(self, ids):
+        with self._lock:
+            by_id = {g["id"]: g for g in self._cfg["groups"]}
+            if sorted(ids) != sorted(by_id):
+                raise ValidationError("the new order must contain every group exactly once")
+            self._cfg["groups"] = [by_id[i] for i in ids]
+            self._write()
+        self._notify({"groups"})
 
     def delete_device(self, dev_id):
         with self._lock:

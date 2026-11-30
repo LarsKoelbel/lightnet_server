@@ -166,3 +166,19 @@ td.empty { text-align: center; color: var(--muted); padding: 28px; }
 .banner.row { display: flex; }
 
 a.btn { text-decoration: none; display: inline-block; }
+
+/* device groups */
+tr.group-row td { background: var(--panel-2); cursor: pointer; user-select: none; }
+tr.group-row:hover td { background: #282d36; }
+tr.group-row.drop td { background: #3a3220; }
+tbody.dragging tr.group-row td { outline: 1px dashed var(--line); outline-offset: -1px; }
+tr.group-row .chev { width: 12px; color: var(--muted); }
+tr.group-empty td { padding: 10px; }
+tr[draggable="true"] { -webkit-user-drag: element; }
+.gdot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
+.gchip { display: inline-block; font-size: 11px; font-weight: 500; padding: 0 6px; border: 1px solid; border-radius: 8px; margin-left: 6px; }
+.grow { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.grow .gname { flex: 1; min-width: 120px; }
+.swatches { display: inline-flex; gap: 4px; }
+.swatch { width: 16px; height: 16px; border-radius: 50%; border: 2px solid transparent; padding: 0; cursor: pointer; }
+.swatch.on { border-color: var(--text); }

@@ -15,6 +15,9 @@ const S = {
   sort: { key: "ip", dir: 1 },
   logFilter: { source: "", q: "", debug: false },
   ping: {},  // device id -> {state: "busy"|status, text, title, ip, time}
+  groups: [], groupColors: null,
+  groupView: localStorage.getItem("ln.groupView") !== "0",
+  collapsed: new Set((() => { try { return JSON.parse(localStorage.getItem("ln.collapsed") || "[]"); } catch (e) { return []; } })()),
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -453,15 +456,22 @@ function eventRow(e) {
 
 /* ---- devices */
 PAGES.devices = {
-  async load() { S.devices = await api("GET", "/api/devices"); },
+  async load() {
+    const [devices, g] = await Promise.all([api("GET", "/api/devices"), api("GET", "/api/groups")]);
+    S.devices = devices;
+    S.groups = g.groups;
+    S.groupColors = g.colors;
+  },
   async enter() {
     await Promise.all([this.load(), S.settings ? null : loadSettings()]);
     $("#page").innerHTML = `
       <div class="row"><h1>Devices</h1><span class="spacer"></span>
+        <button class="btn" id="manage-groups">Manage groups</button>
         <button class="btn primary" id="add-dev">+ Add device</button></div>
       <div class="toolbar">
-        <input class="search" id="dev-q" placeholder="Search name, IP, MAC, note…" value="${esc(S.filter.q)}">
+        <input class="search" id="dev-q" placeholder="Search name, IP, MAC, note, group…" value="${esc(S.filter.q)}">
         <label class="row small"><input type="checkbox" id="dev-lease" ${S.filter.lease ? "checked" : ""}> active lease only</label>
+        <label class="row small"><input type="checkbox" id="dev-groupview" ${S.groupView ? "checked" : ""}> show groups</label>
         <span id="tag-filter"></span>
         <span class="spacer"></span><span class="muted small" id="dev-count"></span>
       </div>
@@ -481,8 +491,14 @@ PAGES.devices = {
         </tr></thead>
         <tbody id="dev-body"></tbody></table></div>`;
     $("#add-dev").onclick = () => openDevice(null);
+    $("#manage-groups").onclick = () => manageGroups();
     $("#dev-q").oninput = (e) => { S.filter.q = e.target.value; this.renderTable(); };
     $("#dev-lease").onchange = (e) => { S.filter.lease = e.target.checked; this.renderTable(); };
+    $("#dev-groupview").onchange = (e) => {
+      S.groupView = e.target.checked;
+      localStorage.setItem("ln.groupView", S.groupView ? "1" : "0");
+      this.renderTable();
+    };
     $$("th[data-sort]").forEach((th) => th.onclick = () => {
       const k = th.dataset.sort;
       S.sort = { key: k, dir: S.sort.key === k ? -S.sort.dir : 1 };
@@ -492,7 +508,10 @@ PAGES.devices = {
       this.visible().forEach((d) => e.target.checked ? S.sel.add(d.id) : S.sel.delete(d.id));
       this.renderTable();
     };
-    $("#dev-body").onclick = (e) => {
+    const body = $("#dev-body");
+    body.onclick = (e) => {
+      const gr = e.target.closest("tr[data-group]");
+      if (gr) { this.groupClick(e, gr.dataset.group); return; }
       const tr = e.target.closest("tr[data-id]");
       if (!tr) return;
       const id = tr.dataset.id;
@@ -513,6 +532,35 @@ PAGES.devices = {
         openDevice(S.devices.find((x) => x.id === id));
       }
     };
+    // drag devices onto a group header to move them (all selected devices if the dragged one is selected)
+    body.addEventListener("dragstart", (e) => {
+      const tr = e.target.closest("tr[data-id]");
+      if (!tr) return;
+      const ids = S.sel.has(tr.dataset.id) ? [...S.sel] : [tr.dataset.id];
+      e.dataTransfer.setData("text/plain", JSON.stringify(ids));
+      e.dataTransfer.effectAllowed = "move";
+      body.classList.add("dragging");
+    });
+    body.addEventListener("dragend", () => {
+      body.classList.remove("dragging");
+      $$("tr.drop", body).forEach((r) => r.classList.remove("drop"));
+    });
+    body.addEventListener("dragover", (e) => {
+      const gr = e.target.closest("tr[data-group]");
+      if (!gr) return;
+      e.preventDefault();
+      $$("tr.drop", body).forEach((r) => r !== gr && r.classList.remove("drop"));
+      gr.classList.add("drop");
+    });
+    body.addEventListener("drop", (e) => {
+      const gr = e.target.closest("tr[data-group]");
+      if (!gr) return;
+      e.preventDefault();
+      gr.classList.remove("drop");
+      let ids = [];
+      try { ids = JSON.parse(e.dataTransfer.getData("text/plain")); } catch (err) { return; }
+      this.moveToGroup(ids, gr.dataset.group);
+    });
     $("#tag-filter").onclick = (e) => {
       const t = e.target.closest(".tag");
       if (!t) return;
@@ -522,14 +570,18 @@ PAGES.devices = {
     this.renderTable();
   },
   async refresh() { await this.load(); this.renderTable(); },
+  groupOf(d) {
+    return S.groups.find((g) => g.id === d.group) || null;
+  },
   visible() {
     const q = S.filter.q.trim().toLowerCase();
     let list = S.devices.filter((d) => {
       if (S.filter.lease && !(d.lease && d.lease.state === "bound")) return false;
       for (const t of S.filter.tags) if (!d.tags.includes(t)) return false;
       if (!q) return true;
+      const g = this.groupOf(d);
       return [d.internal_name, d.own_name, d.hostname, d.ip, d.mac, d.note, d.tags.join(" "),
-        d.lease && d.lease.vendor_class].some((x) => (x || "").toLowerCase().includes(q));
+        d.lease && d.lease.vendor_class, g && g.name].some((x) => (x || "").toLowerCase().includes(q));
     });
     const key = {
       name: (d) => devName(d).toLowerCase(), ip: (d) => ipNum(d.ip), mac: (d) => d.mac,
@@ -537,6 +589,73 @@ PAGES.devices = {
     }[S.sort.key];
     list.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0) * S.sort.dir);
     return list;
+  },
+  filtering() {
+    return !!(S.filter.q.trim() || S.filter.tags.size || S.filter.lease);
+  },
+  groupClick(e, gid) {
+    const inGroup = this.visible().filter((d) => (this.groupOf(d) ? d.group : "") === gid);
+    if (e.target.matches("input.gsel")) {
+      inGroup.forEach((d) => e.target.checked ? S.sel.add(d.id) : S.sel.delete(d.id));
+      this.renderTable();
+      return;
+    }
+    if (e.target.closest("[data-gadd]")) { openDevice(null, { group: gid }); return; }
+    if (e.target.closest("[data-gedit]")) { manageGroups(); return; }
+    S.collapsed.has(gid) ? S.collapsed.delete(gid) : S.collapsed.add(gid);
+    localStorage.setItem("ln.collapsed", JSON.stringify([...S.collapsed]));
+    this.renderTable();
+  },
+  async moveToGroup(ids, gid) {
+    if (!ids.length) return;
+    try {
+      const res = await api("POST", "/api/devices/bulk", { ids, action: "set", values: { group: gid } });
+      res.errors.forEach((x) => toast(x, "error"));
+      const g = S.groups.find((x) => x.id === gid);
+      toast(`${res.done} device(s) moved to ${g ? g.name : "no group"}`, "ok");
+      await this.refresh();
+    } catch (err) { toast(err.message, "error"); }
+  },
+  deviceRow(d, live, color) {
+    const l = d.lease;
+    const lstate = l ? l.state : "";
+    const ltitle = !live ? "lease state unavailable in config-only mode"
+      : l ? `${l.state}${l.expires ? " · expires " + fmtTime(l.expires) : ""}` : "no lease yet";
+    const sub = d.internal_name && d.own_name ? d.own_name : "";
+    const g = !S.groupView && this.groupOf(d);
+    return `<tr class="clickable ${S.sel.has(d.id) ? "selected" : ""}" data-id="${esc(d.id)}" draggable="true">
+      <td style="${color ? `box-shadow: inset 3px 0 0 ${esc(color)}` : ""}"><input type="checkbox" class="sel" ${S.sel.has(d.id) ? "checked" : ""}></td>
+      <td title="${esc(ltitle)}">${live ? `<span class="ldot ${esc(lstate)}"></span>` : ""}</td>
+      <td><div class="name-main">${esc(devName(d))}${d.dhcp_enabled ? "" : ' <span class="badge">DHCP off</span>'}
+          ${g ? `<span class="gchip" style="border-color:${esc(g.color)};color:${esc(g.color)}">${esc(g.name)}</span>` : ""}</div>
+          ${sub ? `<div class="name-sub">${esc(sub)}</div>` : ""}</td>
+      <td class="mono">${esc(d.ip)}${d.in_pool ? "" : ' <span class="badge" title="fixed address outside the pool">fixed</span>'}
+          ${d.pending_ip_change ? `<div class="name-sub" title="device still holds its old lease">still on ${esc(l.ip)}</div>` : ""}</td>
+      <td class="mono small">${esc(d.mac)}</td>
+      <td class="mono small">${esc(d.effective.fqdn)}</td>
+      <td>${d.tags.map((t) => `<span class="tag ${S.filter.tags.has(t) ? "on" : ""}" data-tag="${esc(t)}">${esc(t)}</span>`).join("")}</td>
+      <td><button class="btn small ghost" data-inet title="click to toggle">${d.allow_internet ? '<span style="color:var(--ok)">allowed</span>' : '<span style="color:var(--bad)">blocked</span>'}</button></td>
+      <td class="small muted" title="${esc(l ? fmtTime(l.last_seen) : "")}">${live && l ? ago(l.last_seen) : "—"}</td>
+      <td style="white-space:nowrap">${pingCell(d, live)}
+        <a class="btn small ghost" data-open href="http://${esc(d.ip)}/" target="_blank" rel="noopener" title="open http://${esc(d.ip)}/ in a new tab">Open ↗</a></td>
+    </tr>`;
+  },
+  groupHeader(g, devs, live) {
+    const collapsed = S.collapsed.has(g.id);
+    const leased = devs.filter((d) => d.lease && d.lease.state === "bound").length;
+    const blocked = devs.filter((d) => !d.allow_internet).length;
+    const allSel = devs.length > 0 && devs.every((d) => S.sel.has(d.id));
+    return `<tr class="group-row" data-group="${esc(g.id)}">
+      <td style="box-shadow: inset 3px 0 0 ${esc(g.color)}"><input type="checkbox" class="gsel" ${allSel ? "checked" : ""} ${devs.length ? "" : "disabled"} title="select all devices of this group"></td>
+      <td colspan="9"><div class="row">
+        <span class="chev">${collapsed ? "▸" : "▾"}</span>
+        <span class="gdot" style="background:${esc(g.color)}"></span>
+        <b>${esc(g.name)}</b>
+        <span class="muted small">${devs.length} device${devs.length === 1 ? "" : "s"}${live && devs.length ? ` · ${leased} with lease` : ""}${blocked ? ` · ${blocked} without internet` : ""}</span>
+        <span class="spacer"></span>
+        ${g.id ? `<button class="btn small ghost" data-gadd title="add a device to this group">+ Add</button>
+          <button class="btn small ghost" data-gedit>Edit</button>` : ""}
+      </div></td></tr>`;
   },
   renderTable() {
     const body = $("#dev-body");
@@ -553,29 +672,29 @@ PAGES.devices = {
       th.textContent = th.textContent.replace(/ [▲▼]$/, "") + (th.dataset.sort === S.sort.key ? (S.sort.dir > 0 ? " ▲" : " ▼") : "");
     });
     $("#sel-all").checked = list.length > 0 && list.every((d) => S.sel.has(d.id));
-    body.innerHTML = list.length ? list.map((d) => {
-      const l = d.lease;
-      const lstate = l ? l.state : "";
-      const ltitle = !live ? "lease state unavailable in config-only mode"
-        : l ? `${l.state}${l.expires ? " · expires " + fmtTime(l.expires) : ""}` : "no lease yet";
-      const sub = d.internal_name && d.own_name ? d.own_name : "";
-      return `<tr class="clickable ${S.sel.has(d.id) ? "selected" : ""}" data-id="${esc(d.id)}">
-        <td><input type="checkbox" class="sel" ${S.sel.has(d.id) ? "checked" : ""}></td>
-        <td title="${esc(ltitle)}">${live ? `<span class="ldot ${esc(lstate)}"></span>` : ""}</td>
-        <td><div class="name-main">${esc(devName(d))}${d.dhcp_enabled ? "" : ' <span class="badge">DHCP off</span>'}</div>
-            ${sub ? `<div class="name-sub">${esc(sub)}</div>` : ""}</td>
-        <td class="mono">${esc(d.ip)}${d.in_pool ? "" : ' <span class="badge" title="fixed address outside the pool">fixed</span>'}
-            ${d.pending_ip_change ? `<div class="name-sub" title="device still holds its old lease">still on ${esc(l.ip)}</div>` : ""}</td>
-        <td class="mono small">${esc(d.mac)}</td>
-        <td class="mono small">${esc(d.effective.fqdn)}</td>
-        <td>${d.tags.map((t) => `<span class="tag ${S.filter.tags.has(t) ? "on" : ""}" data-tag="${esc(t)}">${esc(t)}</span>`).join("")}</td>
-        <td><button class="btn small ghost" data-inet title="click to toggle">${d.allow_internet ? '<span style="color:var(--ok)">allowed</span>' : '<span style="color:var(--bad)">blocked</span>'}</button></td>
-        <td class="small muted" title="${esc(l ? fmtTime(l.last_seen) : "")}">${live && l ? ago(l.last_seen) : "—"}</td>
-        <td style="white-space:nowrap">${pingCell(d, live)}
-          <a class="btn small ghost" data-open href="http://${esc(d.ip)}/" target="_blank" rel="noopener" title="open http://${esc(d.ip)}/ in a new tab">Open ↗</a></td>
-      </tr>`;
-    }).join("") : `<tr><td colspan="10" class="empty">${S.devices.length ? "No device matches the filter." :
-      "No devices yet. Devices appear here automatically when they request an address, or add one manually."}</td></tr>`;
+    let html;
+    if (!S.devices.length) {
+      html = `<tr><td colspan="10" class="empty">No devices yet. Devices appear here automatically when they request an address, or add one manually.</td></tr>`;
+    } else if (S.groupView && S.groups.length) {
+      const sections = S.groups.concat([{ id: "", name: "Ungrouped", color: "#4b5263" }]);
+      html = sections.map((g) => {
+        const devs = list.filter((d) => (this.groupOf(d) ? d.group : "") === g.id);
+        if (!devs.length && this.filtering()) return "";  // hide empty sections while filtering
+        let rows = "";
+        if (!S.collapsed.has(g.id)) {
+          rows = devs.length ? devs.map((d) => this.deviceRow(d, live, g.color)).join("")
+            : `<tr class="group-empty"><td></td><td colspan="9" class="muted small">No devices. Drag devices onto the group header, or select some and use "Move to group".</td></tr>`;
+        }
+        return this.groupHeader(g, devs, live) + rows;
+      }).join("") || `<tr><td colspan="10" class="empty">No device matches the filter.</td></tr>`;
+    } else {
+      html = list.length ? list.map((d) => this.deviceRow(d, live, this.groupOf(d) && this.groupOf(d).color)).join("")
+        : `<tr><td colspan="10" class="empty">No device matches the filter.</td></tr>`;
+      if (S.groupView && !S.groups.length) {
+        html += `<tr><td colspan="10" class="muted small" style="text-align:center">Tip: create groups (e.g. FOH, lights, video) with "Manage groups" to organise this list.</td></tr>`;
+      }
+    }
+    body.innerHTML = html;
     this.renderBulk();
   },
   renderBulk() {
@@ -583,15 +702,34 @@ PAGES.devices = {
     const el = $("#bulk");
     if (!n) { el.innerHTML = ""; return; }
     el.innerHTML = `<div class="bulkbar"><b>${n} selected</b>
+      <select data-b="group" style="width:auto;padding:4px 8px;font-size:12px">
+        <option value="">Move to group…</option>
+        ${S.groups.map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join("")}
+        <option value="__none">(no group)</option>
+        <option value="__new">+ new group…</option>
+      </select>
       <button class="btn small" data-b="allow">Allow internet</button>
       <button class="btn small" data-b="block">Block internet</button>
       <button class="btn small" data-b="addtag">Add tag…</button>
       <button class="btn small" data-b="rmtag">Remove tag…</button>
       <button class="btn small danger" data-b="delete">Delete</button>
       <span class="spacer"></span><button class="btn small ghost" data-b="clear">Clear selection</button></div>`;
+    $('select[data-b="group"]', el).onchange = async (e) => {
+      let gid = e.target.value;
+      if (!gid) return;
+      if (gid === "__new") {
+        const name = prompt("Name of the new group:");
+        if (!name || !name.trim()) { e.target.value = ""; return; }
+        try {
+          const color = S.groupColors[S.groups.length % S.groupColors.length];
+          gid = (await api("POST", "/api/groups", { name: name.trim(), color })).id;
+        } catch (err) { toast(err.message, "error"); e.target.value = ""; return; }
+      }
+      this.moveToGroup([...S.sel], gid === "__none" ? "" : gid);
+    };
     el.onclick = async (e) => {
       const b = e.target.dataset.b;
-      if (!b) return;
+      if (!b || b === "group") return;
       const ids = [...S.sel];
       let req;
       if (b === "clear") { S.sel.clear(); this.renderTable(); return; }
@@ -615,6 +753,70 @@ PAGES.devices = {
     };
   },
 };
+
+/* group management dialog: changes apply immediately */
+async function manageGroups() {
+  const render = () => {
+    const counts = {};
+    S.devices.forEach((d) => { counts[d.group] = (counts[d.group] || 0) + 1; });
+    const swatches = (g) => S.groupColors.map((c) => `<button type="button" class="swatch ${g.color === c ? "on" : ""}"
+      style="background:${c}" data-color="${c}" title="${c}"></button>`).join("");
+    const m = openModal(`<div class="modal-head"><h2>Groups</h2><span class="spacer"></span>
+        <button class="btn ghost small" data-close>✕</button></div>
+      <div class="muted small" style="margin-bottom:10px">Each device can be in one group. Changes are saved immediately.
+        Deleting a group keeps its devices (they become ungrouped).</div>
+      <div id="glist">${S.groups.length ? S.groups.map((g, i) => `<div class="grow" data-g="${esc(g.id)}">
+          <span class="gdot" style="background:${esc(g.color)}"></span>
+          <input class="gname" value="${esc(g.name)}" maxlength="40">
+          <span class="swatches">${swatches(g)}</span>
+          <span class="muted small" style="width:80px">${counts[g.id] || 0} device${counts[g.id] === 1 ? "" : "s"}</span>
+          <button class="btn small ghost" data-move="-1" ${i === 0 ? "disabled" : ""} title="move up">↑</button>
+          <button class="btn small ghost" data-move="1" ${i === S.groups.length - 1 ? "disabled" : ""} title="move down">↓</button>
+          <button class="btn small danger" data-del>Delete</button></div>`).join("")
+        : '<div class="placeholder">No groups yet.</div>'}</div>
+      <form id="gadd" class="input-group" style="margin-top:14px">
+        <input id="gadd-name" placeholder="New group, e.g. FOH, lights, video, network" maxlength="40">
+        <button class="btn primary">Add group</button></form>`);
+    $$("[data-close]", m).forEach((b) => b.onclick = () => { closeModal(); PAGES.devices.refresh().catch(() => {}); });
+    const reload = async () => { const g = await api("GET", "/api/groups"); S.groups = g.groups; render(); };
+    const act = async (fn) => { try { await fn(); } catch (err) { toast(err.message, "error"); } await reload(); };
+    $("#gadd", m).onsubmit = (e) => {
+      e.preventDefault();
+      const name = $("#gadd-name").value.trim();
+      if (!name) return;
+      const color = S.groupColors[S.groups.length % S.groupColors.length];
+      act(() => api("POST", "/api/groups", { name, color }));
+    };
+    $$(".grow", m).forEach((row) => {
+      const id = row.dataset.g;
+      const g = S.groups.find((x) => x.id === id);
+      const name = $(".gname", row);
+      const saveName = () => { if (name.value.trim() && name.value.trim() !== g.name) act(() => api("PUT", "/api/groups/" + id, { name: name.value.trim() })); };
+      name.onblur = saveName;
+      name.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); name.blur(); } };
+      row.onclick = (e) => {
+        const sw = e.target.closest("[data-color]");
+        if (sw) act(() => api("PUT", "/api/groups/" + id, { color: sw.dataset.color }));
+        const mv = e.target.closest("[data-move]");
+        if (mv) {
+          const ids = S.groups.map((x) => x.id);
+          const i = ids.indexOf(id), j = i + Number(mv.dataset.move);
+          [ids[i], ids[j]] = [ids[j], ids[i]];
+          act(() => api("POST", "/api/groups/order", { ids }));
+        }
+        if (e.target.closest("[data-del]")) {
+          const n = counts[id] || 0;
+          if (confirm(`Delete group "${g.name}"?${n ? ` Its ${n} device(s) become ungrouped.` : ""}`)) {
+            act(async () => { await api("DELETE", "/api/groups/" + id); S.devices.forEach((d) => { if (d.group === id) d.group = ""; }); });
+          }
+        }
+      };
+    });
+    $("#gadd-name", m).focus();
+  };
+  if (!S.groupColors) await PAGES.devices.load();
+  render();
+}
 
 /* ping: the result is kept per device so the 3 s table refresh doesn't wipe it */
 const PING_CLS = { ok: "ok", present: "warn", conflict: "bad", down: "bad" };
@@ -658,7 +860,7 @@ function openDevice(dev, prefill) {
   const isNew = !dev;
   const st = S.settings;
   const d = dev || { mac: "", ip: "", internal_name: "", hostname: "", gateway: null, dns_servers: null,
-    lease_time: null, allow_internet: st.gateway.default_allow_internet, dhcp_enabled: true, note: "", tags: [], ...(prefill || {}) };
+    lease_time: null, allow_internet: st.gateway.default_allow_internet, dhcp_enabled: true, note: "", tags: [], group: "", ...(prefill || {}) };
   const defGw = st.dhcp.offer_gateway ? st.dhcp.gateway : "none";
   const defDns = st.dhcp.offer_dns && st.dhcp.dns_servers.length ? st.dhcp.dns_servers.join(", ") : "none";
   const gwVal = d.gateway === null ? "" : d.gateway === "" ? "none" : d.gateway;
@@ -682,6 +884,10 @@ function openDevice(dev, prefill) {
     <form id="dev-form" class="form">
       <label>Name</label><div><input id="d-name" value="${esc(d.internal_name)}" placeholder="${esc(d.own_name || "e.g. FOH grandMA3")}">
         <div class="help">Display name in this tool.</div></div>
+      <label>Group</label><div><select id="d-group">
+        <option value="">(no group)</option>
+        ${S.groups.map((g) => `<option value="${esc(g.id)}" ${g.id === d.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}
+        </select>${S.groups.length ? "" : '<div class="help">Create groups with "Manage groups" on the devices page.</div>'}</div>
       <label>Hostname</label><div><div class="input-suffix"><input id="d-host" class="mono" value="${esc(d.hostname)}" placeholder="e.g. foh"><span>.${esc(st.dns.domain)}</span></div>
         <div class="help">Resolved by the DNS server of this tool.</div></div>
       <label>MAC address</label><div><input id="d-mac" class="mono" value="${esc(d.mac)}" placeholder="aa:bb:cc:dd:ee:ff"></div>
@@ -736,6 +942,7 @@ function openDevice(dev, prefill) {
         allow_internet: $("#d-inet").checked,
         dhcp_enabled: $("#d-dhcp").checked,
         tags: $("#d-tags").value.split(",").map((t) => t.trim()).filter(Boolean),
+        group: $("#d-group").value,
         note: $("#d-note").value,
       };
       const res = isNew ? await api("POST", "/api/devices", payload) : await api("PUT", "/api/devices/" + d.id, payload);
@@ -941,6 +1148,7 @@ PAGES.gateway = {
       const add = e.target.closest("[data-add-ip]");
       if (add) {
         if (!S.settings) await loadSettings();
+        await PAGES.devices.load();  // groups for the editor
         openDevice(null, { ip: add.dataset.addIp, mac: add.dataset.mac || "" });
         return;
       }
