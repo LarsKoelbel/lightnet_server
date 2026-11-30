@@ -151,11 +151,33 @@ function renderChrome() {
   $("#mode-badge").innerHTML = live
     ? '<span class="badge ok">● live</span>'
     : '<span class="badge warn">● config-only</span>';
-  $("#banner").innerHTML = live ? "" :
+  let html = live ? "" :
     `<div class="banner warn"><b>Config-only mode.</b> Every change is saved to
-     <code>${esc(st.config_dir)}</code>, but DHCP, DNS and the gateway are not running on this machine.
-     Copy the config folder to the Pi (or use export/import in Settings) to apply it.</div>`;
+     <code>${esc(st.config_dir)}</code>, but DHCP, DNS, the gateway and the network settings are not
+     applied on this machine. Copy the config folder to the Pi (or use export/import in Settings) to apply it.</div>`;
+  const p = st.network_pending;
+  if (p) {
+    html += `<div class="banner warn row"><span><b>Network change pending.</b> Confirm that you can still reach
+      this page, otherwise the previous settings (${esc(p.old_ip)}) are restored in <b>${p.seconds_left} s</b>.</span>
+      <span class="spacer"></span><button class="btn primary small" data-net="confirm">Keep new settings</button>
+      <button class="btn small" data-net="revert">Revert now</button></div>`;
+  }
+  setHTML($("#banner"), html);
 }
+
+function setHTML(el, html) {
+  if (el && el._html !== html) { el.innerHTML = html; el._html = html; }
+}
+
+$("#banner").addEventListener("click", async (e) => {
+  const a = e.target.dataset.net;
+  if (!a) return;
+  try {
+    await api("POST", "/api/network/" + a);
+    toast(a === "confirm" ? "Network settings kept" : "Network settings reverted", a === "confirm" ? "ok" : "warn");
+    tick();
+  } catch (err) { toast(err.message, "error"); }
+});
 
 /* ------------------------------------------------------------------ router */
 
@@ -185,10 +207,12 @@ const modalOpen = () => !!$(".modal-bg");
 
 const FIELDS = {
   network: [
+    { k: "manage_lan", label: "Configure interface", type: "bool", text: "let lightnet set the address of the lighting interface (NetworkManager)", help: "Off: configure the interface yourself; lightnet only uses the values below." },
     { k: "lan_interface", label: "Lighting network interface", type: "text", help: "Interface DHCP/DNS are served on, e.g. eth0." },
-    { k: "server_ip", label: "Server IP", type: "ip", help: "Static address of this server on the lighting network. This does not change the OS network config; set the same address there." },
+    { k: "server_ip", label: "Server IP", type: "ip", help: "Static address of this server on the lighting network." },
     { k: "netmask", label: "Netmask", type: "ip" },
-    { k: "wan_interface", label: "Internet interface", type: "text", help: "Interface with the venue/internet connection, e.g. wlan0." },
+    { k: "extra_addresses", label: "Additional addresses", type: "iplist", help: "Optional, comma separated with prefix, e.g. 2.0.0.10/8 to also reach an Art-Net 2.x network." },
+    { k: "wan_interface", label: "Internet interface", type: "text", help: "WiFi interface for the venue/internet connection, e.g. wlan0." },
   ],
   dhcp: [
     { k: "enabled", label: "DHCP server", type: "bool", text: "enabled" },
@@ -222,8 +246,7 @@ const FIELDS = {
     { k: "log_blocked", label: "Blocked attempts", type: "bool", text: "log devices that try to reach the internet without permission" },
   ],
   wifi: [
-    { k: "country", label: "Country code", type: "text", help: "Regulatory domain, 2 letters (e.g. DE)." },
-    { k: "wpa_supplicant_path", label: "wpa_supplicant.conf", type: "text" },
+    { k: "country", label: "Country code", type: "text", help: "WiFi regulatory domain, 2 letters (e.g. DE). Determines the allowed channels." },
   ],
   web: [
     { k: "pin", label: "PIN", type: "text", help: "At least 4 characters. Changing it logs out all other sessions." },
@@ -363,7 +386,8 @@ PAGES.dashboard = {
         </div>${sv.dhcp.stats ? `<div class="muted small" style="margin-top:10px">DHCP packets: ${sv.dhcp.stats.received} received, ${sv.dhcp.stats.sent} sent, ${sv.dhcp.stats.errors} errors</div>` : ""}</div>
         <div class="card"><h2>Interfaces</h2><div class="kv">
           <span>Lighting</span><span>${iface(st.interfaces.lan)}</span>
-          <span>Internet</span><span>${iface(st.interfaces.wan)}</span>
+          <span>WiFi</span><span>${iface(st.interfaces.wan)}</span>
+          <span>Internet</span><span>${live ? uplinkBadge(st.uplink) : '<span class="muted">not checked</span>'}</span>
         </div></div>
         <div class="card"><h2>Devices</h2>
           <div class="row" style="gap:28px">
@@ -689,33 +713,230 @@ PAGES.gateway = {
   },
 };
 
-/* ---- WiFi (preview) */
+/* ---- WiFi */
+function bars(signal) {
+  const n = signal >= 75 ? 4 : signal >= 50 ? 3 : signal >= 25 ? 2 : 1;
+  return `<span class="bars" title="${signal}%">${[1, 2, 3, 4].map((i) => `<i class="${i <= n ? "on" : ""}" style="height:${i * 3 + 2}px"></i>`).join("")}</span>`;
+}
+
+function uplinkBadge(u) {
+  if (!u || u.online == null) return '<span class="muted">checking…</span>';
+  return u.online ? '<span class="badge ok">reachable</span>' : '<span class="badge bad">not reachable</span>';
+}
+
 PAGES.wifi = {
+  scan: null,
+  scanning: false,
+  data: null,
   async enter() {
     const st = await loadSettings();
-    $("#page").innerHTML = `<h1>WiFi</h1>${notImplemented("Connecting to the venue WiFi")}
+    this.data = await api("GET", "/api/wifi");
+    const avail = this.data.available;
+    $("#page").innerHTML = `<h1>WiFi <span class="muted small">venue / internet connection</span></h1>
+      ${avail ? "" : `<div class="banner info">WiFi is controlled on the Pi through NetworkManager and is
+        not available here (${esc(this.data.reason)}). Only the country setting below is saved.</div>`}
       <div class="grid">
-        <div class="card"><h2>Connection</h2><div class="kv">
-          <span>Interface</span><span class="mono">${esc(st.network.wan_interface)}</span>
-          <span>Network</span><span class="muted">—</span>
-          <span>Address</span><span class="muted">—</span>
-          <span>Signal</span><span class="muted">—</span>
-        </div></div>
-        <div class="card"><h2>Connect to a network</h2>
-          <div class="form">
-            <label>Network (SSID)</label><input disabled placeholder="select or type">
-            <label>Password</label><input type="password" disabled>
-            <label>Hidden network</label><div class="check"><input type="checkbox" disabled></div>
-          </div>
-          <div class="form-actions"><button class="btn primary" disabled>Connect</button></div>
+        ${avail ? `
+        <div class="card"><div class="row"><h2>Connection</h2><span class="spacer"></span>
+          <label class="row small"><input type="checkbox" id="w-radio"> WiFi on</label></div>
+          <div id="w-status"></div>
+          <div class="form-actions"><button class="btn" id="w-disc">Disconnect</button>
+            <button class="btn" id="w-check">Check internet</button></div>
+        </div>
+        <div class="card"><h2>Connecting</h2><div id="w-job"></div>
+          <div class="muted small" style="margin-top:10px">WPA/WPA2/WPA3 personal (password) and open networks are supported.
+          Networks that need a login page in the browser (captive portal) or a username (enterprise) cannot be used by the Pi.</div>
         </div>
         <div class="card wide"><div class="row"><h2>Available networks</h2><span class="spacer"></span>
-          <button class="btn small" disabled>Scan</button></div>
-          <div class="placeholder">Scanning will be available in a later step.</div></div>
-        <div class="card wide"><h2>Saved networks</h2><div class="placeholder">Will list the networks in wpa_supplicant.conf.</div></div>
-        <div class="card wide"><h2>Settings</h2>${sectionForm("wifi", st.wifi)}</div>
+          <button class="btn small" id="w-hidden">Hidden network…</button>
+          <button class="btn small primary" id="w-scan">Scan</button></div>
+          <div id="w-scan-list"></div></div>
+        <div class="card wide"><h2>Saved networks</h2>
+          <div class="muted small" style="margin-bottom:8px">The Pi connects automatically to saved networks in range, highest priority first.</div>
+          <div id="w-saved"></div></div>` : ""}
+        <div class="card wide"><h2>Settings</h2>${sectionForm("wifi", st.wifi)}
+          <div class="muted small" style="margin-top:8px">The WiFi interface is set on the Ethernet page (internet interface).</div></div>
       </div>`;
     bindSectionForms($("#page"));
+    if (!avail) return;
+    $("#w-radio").onchange = (e) => this.act("POST", "/api/wifi/radio", { enabled: e.target.checked }, e.target.checked ? "WiFi on" : "WiFi off");
+    $("#w-disc").onclick = () => this.act("POST", "/api/wifi/disconnect", {}, "Disconnected");
+    $("#w-check").onclick = async () => { await api("POST", "/api/uplink/check"); this.refresh(); };
+    $("#w-scan").onclick = () => this.doScan();
+    $("#w-hidden").onclick = () => this.connectDialog(null, true);
+    $("#w-scan-list").onclick = (e) => {
+      const b = e.target.closest("[data-ssid]");
+      if (b) this.connectDialog(this.scan.find((n) => n.ssid === b.dataset.ssid));
+    };
+    $("#w-saved").onclick = (e) => {
+      const c = e.target.closest("[data-up]"), f = e.target.closest("[data-forget]");
+      if (c) this.act("POST", "/api/wifi/connect", { uuid: c.dataset.up }, null);
+      if (f && confirm("Forget this network and its password?")) this.act("DELETE", "/api/wifi/saved/" + f.dataset.forget, {}, "Network forgotten");
+    };
+    $("#w-saved").onchange = (e) => {
+      const tr = e.target.closest("tr[data-uuid]");
+      if (!tr) return;
+      const body = e.target.dataset.f === "auto" ? { autoconnect: e.target.checked } : { priority: Number(e.target.value) };
+      this.act("PUT", "/api/wifi/saved/" + tr.dataset.uuid, body, "Saved");
+    };
+    this.render();
+    if (!this.scan) this.doScan();
+  },
+  async act(method, path, body, okMsg) {
+    try { await api(method, path, body); if (okMsg) toast(okMsg, "ok"); }
+    catch (err) { toast(err.message, "error"); }
+    await this.refresh();
+  },
+  async refresh() {
+    if (!this.data || !this.data.available) return;
+    this.data = await api("GET", "/api/wifi");
+    this.render();
+  },
+  async doScan() {
+    if (this.scanning) return;
+    this.scanning = true;
+    this.renderScan();
+    try { this.scan = await api("POST", "/api/wifi/scan"); }
+    catch (err) { toast("Scan failed: " + err.message, "error"); }
+    this.scanning = false;
+    this.renderScan();
+  },
+  render() {
+    const d = this.data, dev = d.device || {};
+    if (!$("#w-status")) return;
+    $("#w-radio").checked = !!d.radio;
+    const connected = (dev.state || "").startsWith("connected");
+    setHTML($("#w-status"), `<div class="kv">
+      <span>Interface</span><span class="mono">${esc(d.interface)}</span>
+      <span>State</span><span>${connected ? '<span class="badge ok">connected</span>' : `<span class="badge">${esc(dev.state || "unknown")}</span>`}</span>
+      <span>Network</span><span>${connected ? esc(d.ssid) + (d.signal != null ? " " + bars(d.signal) : "") : "—"}</span>
+      <span>Address</span><span class="mono">${esc((dev.addresses || []).join(", ") || "—")}</span>
+      <span>Gateway</span><span class="mono">${esc(dev.gateway || "—")}</span>
+      <span>DNS</span><span class="mono">${esc((dev.dns || []).join(", ") || "—")}</span>
+      <span>Internet</span><span>${uplinkBadge(d.uplink)}</span>
+    </div>${d.error ? `<div class="error-text small" style="margin-top:8px">${esc(d.error)}</div>` : ""}
+    ${connected && d.uplink && d.uplink.online === false ? '<div class="small lvl-warn" style="margin-top:8px">Connected, but the internet is not reachable. The network may require a browser login (captive portal).</div>' : ""}`);
+    const j = d.job;
+    setHTML($("#w-job"), !j ? '<div class="muted">Pick a network below to connect.</div>'
+      : j.state === "running" ? `<div class="badge warn">connecting to ${esc(j.ssid)}… (up to 45 s)</div>`
+      : j.state === "ok" ? `<div class="badge ok">${esc(j.message)}</div> <span class="muted small">${ago(j.finished)}</span>`
+      : `<div class="badge bad">failed: ${esc(j.ssid)}</div><div class="error-text small" style="margin-top:6px">${esc(j.message)}</div>`);
+    const saved = d.saved || [];
+    setHTML($("#w-saved"), saved.length ? `<div class="table-wrap"><table><thead><tr><th>Network</th><th>Status</th><th>Auto-connect</th><th style="width:110px">Priority</th><th></th></tr></thead><tbody>
+      ${saved.map((n) => `<tr data-uuid="${esc(n.uuid)}"><td>${esc(n.ssid || n.name)}${n.name !== n.ssid ? ` <span class="muted small">(${esc(n.name)})</span>` : ""}</td>
+        <td>${n.active ? '<span class="badge ok">connected</span>' : ""}</td>
+        <td><input type="checkbox" data-f="auto" ${n.autoconnect ? "checked" : ""}></td>
+        <td><input type="number" data-f="prio" value="${n.priority}"></td>
+        <td style="text-align:right">${n.active ? "" : `<button class="btn small" data-up="${esc(n.uuid)}">Connect</button>`}
+          <button class="btn small danger" data-forget="${esc(n.uuid)}">Forget</button></td></tr>`).join("")}
+      </tbody></table></div>` : '<div class="placeholder">No saved networks yet.</div>');
+    this.renderScan();
+  },
+  renderScan() {
+    const el = $("#w-scan-list");
+    if (!el) return;
+    $("#w-scan").disabled = this.scanning;
+    $("#w-scan").textContent = this.scanning ? "Scanning…" : "Scan";
+    const busy = this.data.job && this.data.job.state === "running";
+    if (!this.scan) { setHTML(el, `<div class="placeholder">${this.scanning ? "Scanning…" : "Not scanned yet."}</div>`); return; }
+    setHTML(el, this.scan.length ? `<div class="table-wrap"><table><thead><tr><th>Network</th><th>Signal</th><th>Security</th><th>Band</th><th></th></tr></thead><tbody>
+      ${this.scan.map((n) => `<tr><td>${esc(n.ssid)} ${n.in_use ? '<span class="badge ok">connected</span>' : n.saved ? '<span class="badge">saved</span>' : ""}</td>
+        <td>${bars(n.signal)} <span class="muted small">${n.signal}%</span></td>
+        <td class="small">${n.security ? esc(n.security) : '<span class="lvl-warn">open</span>'}</td>
+        <td class="small muted">${esc(n.bands.join(", "))}</td>
+        <td style="text-align:right">${n.in_use ? "" : `<button class="btn small" data-ssid="${esc(n.ssid)}" ${busy ? "disabled" : ""}>Connect</button>`}</td></tr>`).join("")}
+      </tbody></table></div>` : '<div class="placeholder">No networks found.</div>');
+  },
+  connectDialog(net, hidden = false) {
+    const secured = hidden || !!(net && net.security);
+    const m = openModal(`<div class="modal-head"><h2>${hidden ? "Hidden network" : "Connect to " + esc(net.ssid)}</h2>
+        <span class="spacer"></span><button class="btn ghost small" data-close>✕</button></div>
+      <form id="wc" class="form">
+        ${hidden ? '<label>Network (SSID)</label><input id="wc-ssid">' : ""}
+        ${secured ? `<label>Password</label><div><input id="wc-pw" type="password" autocomplete="new-password">
+          <div class="check small"><input type="checkbox" id="wc-show"><label for="wc-show">show</label></div>
+          ${net && net.saved ? '<div class="help">Leave empty to use the saved password.</div>' : ""}
+          ${hidden ? '<div class="help">Leave empty for an open network.</div>' : ""}</div>` : ""}
+        ${!secured ? '<div></div><div class="lvl-warn">This network is open (unencrypted).</div>' : ""}
+      </form>
+      <div class="form-actions"><button class="btn primary" id="wc-go">Connect</button><button class="btn" data-close>Cancel</button></div>`);
+    $$("[data-close]", m).forEach((b) => b.onclick = closeModal);
+    const pw = $("#wc-pw", m);
+    if ($("#wc-show", m)) $("#wc-show", m).onchange = (e) => { pw.type = e.target.checked ? "text" : "password"; };
+    const go = async () => {
+      const body = { ssid: hidden ? $("#wc-ssid").value : net.ssid, password: pw ? pw.value : "", hidden };
+      try { await api("POST", "/api/wifi/connect", body); closeModal(); toast("Connecting…"); }
+      catch (err) { toast(err.message, "error"); return; }
+      this.refresh();
+    };
+    $("#wc-go", m).onclick = go;
+    $("#wc", m).onsubmit = (e) => { e.preventDefault(); go(); };
+    $("#wc", m).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); go(); } });
+    (hidden ? $("#wc-ssid") : pw || $("#wc-go"))?.focus();
+  },
+};
+
+/* ---- Ethernet */
+PAGES.ethernet = {
+  data: null,
+  async enter() {
+    this.data = await api("GET", "/api/network");
+    const live = S.status.mode === "live";
+    $("#page").innerHTML = `<h1>Ethernet <span class="muted small">lighting network</span></h1>
+      ${live ? "" : `<div class="banner info">In config-only mode these settings are only saved. They are
+        applied to the interface when lightnet starts on the Pi.</div>`}
+      <div class="grid">
+        <div class="card"><h2>Status</h2><div id="eth-status"></div></div>
+        <div class="card"><h2>How changes are applied</h2><div class="small muted">
+          ${live ? `Changes to addresses or the interface are applied immediately. If you change the server IP, open the
+          new address in your browser and confirm within 2 minutes, otherwise the previous settings come back
+          automatically. Global DHCP gateway/DNS that point to this server follow the new address.`
+          : "Nothing is applied on this machine."}</div></div>
+        <div class="card wide"><h2>Settings</h2>${sectionForm("network", this.data.settings)}</div>
+      </div>`;
+    const form = $(".settings-form");
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const values = collectSection("network", form);
+        const res = await api("POST", "/api/network/apply", values);
+        S.settings = null;
+        if (res.pending) this.movedDialog(res.pending); else toast("Saved", "ok");
+        await tick();
+        this.refresh();
+      } catch (err) { toast(err.message, "error"); }
+    });
+    this.render();
+  },
+  async refresh() { this.data = await api("GET", "/api/network"); this.render(); },
+  render() {
+    const el = $("#eth-status");
+    if (!el) return;
+    const st = this.data.status, i = this.data.interfaces.lan, dev = st.device;
+    const live = S.status.mode === "live";
+    setHTML(el, `<div class="kv">
+      <span>Interface</span><span class="mono">${esc(i.name)}</span>
+      <span>Link</span><span>${!live ? '<span class="muted">not checked</span>' : i.up ? '<span class="badge ok">up</span>' : '<span class="badge bad">down (no cable?)</span>'}</span>
+      <span>Configured</span><span class="mono">${esc(st.addresses.join(", "))}</span>
+      <span>Active</span><span class="mono">${live ? esc((dev && dev.addresses.join(", ")) || i.ip || "none") : "—"}</span>
+      <span>MAC</span><span class="mono">${esc(i.mac || (dev && dev.mac) || "—")}</span>
+      <span>Managed by</span><span>${st.managed ? `lightnet <span class="muted small">(NetworkManager profile ${esc(st.profile)}${dev ? ", " + esc(dev.state) : ""})</span>` : "the OS (not lightnet)"}</span>
+    </div>
+    ${live && st.nm_available === false ? '<div class="error-text small" style="margin-top:8px">NetworkManager (nmcli) not found: the interface cannot be configured.</div>' : ""}
+    ${st.error ? `<div class="error-text small" style="margin-top:8px">${esc(st.error)}</div>` : ""}`);
+  },
+  movedDialog(p) {
+    if (p.new_ip === p.old_ip) {
+      toast("Applied. Confirm with 'Keep new settings' at the top within 2 minutes.", "warn", 8000);
+      return;
+    }
+    const url = `${location.protocol}//${p.new_ip}${location.port ? ":" + location.port : ""}/`;
+    openModal(`<div class="modal-head"><h2>Server address changed</h2></div>
+      <p>The server now uses <b class="mono">${esc(p.new_ip)}</b>. Open the new address, log in and click
+      <b>Keep new settings</b> within 2 minutes. Otherwise it goes back to <span class="mono">${esc(p.old_ip)}</span>.</p>
+      <p class="muted small">Your computer needs an address in the same network to reach it.</p>
+      <div class="form-actions"><a class="btn primary" href="${esc(url)}">Open ${esc(url)}</a>
+        <button class="btn" onclick="closeModal()">Stay here</button></div>`);
   },
 };
 
@@ -727,7 +948,6 @@ PAGES.settings = {
     $("#page").innerHTML = `<h1>Settings</h1>
       <div class="grid">
         <div class="card wide"><h2>DHCP</h2>${sectionForm("dhcp", st.dhcp)}</div>
-        <div class="card wide"><h2>Network</h2>${sectionForm("network", st.network, { note: "Changing these restarts the DHCP server." })}</div>
         <div class="card wide"><h2>Web interface</h2>${sectionForm("web", st.web)}</div>
         <div class="card wide"><h2>Configuration file</h2>
           <div class="kv" style="margin-bottom:12px"><span>Location</span><span class="mono">${esc(S.status.config_dir)}</span></div>
@@ -777,7 +997,7 @@ PAGES.log = {
       <div class="toolbar">
         <input class="search" id="log-q" placeholder="Filter…" value="${esc(f.q)}">
         <select id="log-src" style="width:auto"><option value="">all sources</option>
-          ${["system", "config", "devices", "dhcp", "web"].map((s) => `<option ${f.source === s ? "selected" : ""}>${s}</option>`).join("")}</select>
+          ${["system", "config", "devices", "dhcp", "network", "wifi", "uplink", "web"].map((s) => `<option ${f.source === s ? "selected" : ""}>${s}</option>`).join("")}</select>
         <label class="row small"><input type="checkbox" id="log-debug" ${f.debug ? "checked" : ""}> show offers &amp; renewals</label>
         <span class="spacer"></span><span class="muted small">since server start, newest first</span>
       </div>

@@ -11,7 +11,8 @@ over the venue wifi, and a web UI on `http://10.0.0.2`.
 | DHCP server | done |
 | DNS server | UI preview only (settings are saved) |
 | Gateway / metering | UI preview only (settings and per-device "internet" flag are saved) |
-| WiFi setup | UI preview only |
+| Ethernet (eth0 address via NetworkManager, with rollback) | done |
+| WiFi (scan, connect, saved networks via NetworkManager) | done |
 
 ## Running
 
@@ -23,8 +24,8 @@ python3 run.py --config-only        # configure only, no DHCP/DNS/gateway
 ```
 
 **Config-only mode** lets you set up the server on a machine that isn't on the lighting network.
-Every setting and device is real and gets saved, but no DHCP, DNS or gateway is started and no
-ports are opened apart from the web UI (default `http://127.0.0.1:8080`). It turns on automatically
+Every setting and device is real and gets saved, but no DHCP, DNS or gateway is started, the OS
+network configuration is not touched, and no ports are opened apart from the web UI (default `http://127.0.0.1:8080`). It turns on automatically
 when the system isn't Linux. To use the result, copy the `config/` folder to the Pi, or use
 Export/Import under Settings.
 
@@ -43,8 +44,10 @@ config/secret_key    session signing key
 
 ## Install on the Raspberry Pi
 
+Requires a current Raspberry Pi OS (Lite is enough), which uses NetworkManager.
+
 ```sh
-sudo apt install python3-flask
+sudo apt update && sudo apt install -y python3-flask
 sudo cp -r . /opt/lightnet
 sudo cp /opt/lightnet/deploy/lightnet.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -52,14 +55,30 @@ sudo systemctl enable --now lightnet
 journalctl -u lightnet -f
 ```
 
+When it starts, lightnet creates the NetworkManager profile `lightnet-lan` for eth0 with
+10.0.0.2/8, so eth0 needs no manual setup. Connect a laptop to the lighting network (it gets an
+address from lightnet's DHCP), open `http://10.0.0.2`, and configure everything else, including
+the venue WiFi, from there.
+
 Check these on the Pi:
 
-* eth0 needs its static address 10.0.0.2/8 configured in the OS (dhcpcd.conf or NetworkManager).
-  lightnet only uses this address, it does not set it.
 * No other DHCP server can run on the Pi (dnsmasq, isc-dhcp-server), or port 67 is busy.
 * DHCP only answers on the configured lighting interface (`SO_BINDTODEVICE`), never on wlan0.
 * The web UI refuses requests that arrive on the wlan0 address, unless
   "Access from venue wifi" is turned on.
+
+## Ethernet and WiFi
+
+* Ethernet: when "Configure interface" is on, lightnet keeps the `lightnet-lan` profile matched to
+  the settings: static server IP plus optional extra addresses (e.g. `2.0.0.10/8`), never the default
+  route, no IPv6. If you change an address from the web UI, it applies right away and reverts after
+  2 minutes unless you click "Keep new settings" (from the new address if the server IP changed).
+  Global DHCP gateway/DNS entries that pointed to the old server IP move to the new one.
+* WiFi: scanning, connecting (WPA personal or open networks, hidden networks too), and saved
+  networks with auto-connect and priority all go through NetworkManager. Passwords go straight to
+  NetworkManager and lightnet never stores or logs them. Captive-portal and enterprise (username)
+  networks can't be used. The country setting is applied with `raspi-config` (or `iw`).
+* lightnet checks internet reachability every 20 s and shows it on the dashboard and the WiFi page.
 
 ## DHCP behaviour
 

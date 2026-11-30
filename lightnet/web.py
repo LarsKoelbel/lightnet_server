@@ -15,7 +15,9 @@ from . import netutil
 from .config import SECTIONS, ValidationError
 from .dhcp.server import DhcpLogic, free_addresses
 from .events import events
+from .nm import NmError
 from .runtime import Runtime
+from .wifi import WifiError
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -108,6 +110,14 @@ def create_app(rt: Runtime) -> Flask:
     def on_missing(e):
         return err("not found", 404)
 
+    @app.errorhandler(WifiError)
+    def on_wifi(e):
+        return err(str(e), 400)
+
+    @app.errorhandler(NmError)
+    def on_nm(e):
+        return err("NetworkManager: %s" % e, 502)
+
     # -- static ----------------------------------------------------------------
     @app.route("/")
     def index():
@@ -171,11 +181,85 @@ def create_app(rt: Runtime) -> Flask:
 
     @app.put("/api/settings")
     def put_settings():
-        data = body()
-        result = rt.store.update_settings(data)
+        data = dict(body())
+        network = data.pop("network", None)
+        if network is not None:
+            rt.lan.apply(network)  # with rollback protection in live mode
+        if data:
+            result = rt.store.update_settings(data)
+        else:
+            result = {s: rt.store.section(s) for s in SECTIONS}
         if "web" in data:
             session["pin_rev"] = _pin_rev()  # keep the session that changed the PIN
         return jsonify(result)
+
+    # -- ethernet --------------------------------------------------------------
+    @app.get("/api/network")
+    def get_network():
+        return jsonify(settings=rt.store.section("network"), status=rt.lan.status(),
+                       interfaces=rt.interfaces())
+
+    @app.post("/api/network/apply")
+    def apply_network():
+        return jsonify(rt.lan.apply(body()))
+
+    @app.post("/api/network/confirm")
+    def confirm_network():
+        return jsonify(ok=rt.lan.confirm())
+
+    @app.post("/api/network/revert")
+    def revert_network():
+        return jsonify(ok=rt.lan.revert())
+
+    # -- wifi ------------------------------------------------------------------
+    @app.get("/api/wifi")
+    def wifi_status():
+        st = rt.wifi.status()
+        if st["available"]:
+            try:
+                st["saved"] = rt.wifi.saved()
+            except NmError as e:
+                st["saved"], st["error"] = [], str(e)
+        st["uplink"] = rt.uplink.status() if rt.live else None
+        return jsonify(st)
+
+    @app.post("/api/wifi/scan")
+    def wifi_scan():
+        return jsonify(rt.wifi.scan())
+
+    @app.post("/api/wifi/connect")
+    def wifi_connect():
+        d = body()
+        job = rt.wifi.connect(ssid=d.get("ssid"), password=d.get("password"),
+                              hidden=bool(d.get("hidden")), uuid=d.get("uuid"))
+        return jsonify(job=job)
+
+    @app.post("/api/wifi/disconnect")
+    def wifi_disconnect():
+        rt.wifi.disconnect()
+        return jsonify(ok=True)
+
+    @app.post("/api/wifi/radio")
+    def wifi_radio():
+        rt.wifi.set_radio(bool(body().get("enabled")))
+        return jsonify(ok=True)
+
+    @app.put("/api/wifi/saved/<uuid>")
+    def wifi_update_saved(uuid):
+        d = body()
+        rt.wifi.update_saved(uuid, d.get("autoconnect"), d.get("priority"))
+        return jsonify(ok=True)
+
+    @app.delete("/api/wifi/saved/<uuid>")
+    def wifi_forget(uuid):
+        rt.wifi.forget(uuid)
+        return jsonify(ok=True)
+
+    @app.post("/api/uplink/check")
+    def uplink_check():
+        if rt.live:
+            rt.uplink.check_now()
+        return jsonify(rt.uplink.status() if rt.live else None)
 
     # -- devices ---------------------------------------------------------------
     def device_view(dev, cfg, leases):

@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import datetime
 import glob
+import ipaddress
 import json
 import os
 import threading
@@ -32,6 +33,8 @@ DEFAULT_CONFIG = {
         "lan_interface": "eth0",
         "server_ip": "10.0.0.2",
         "netmask": "255.0.0.0",
+        "extra_addresses": [],          # more "ip/prefix" addresses on the lighting interface
+        "manage_lan": True,             # lightnet configures the lighting interface via NetworkManager
         "wan_interface": "wlan0",
     },
     "web": {
@@ -72,7 +75,6 @@ DEFAULT_CONFIG = {
     },
     "wifi": {
         "country": "DE",
-        "wpa_supplicant_path": "/etc/wpa_supplicant/wpa_supplicant.conf",
     },
     "devices": [],
 }
@@ -178,6 +180,28 @@ def validate_section(name: str, data: dict) -> dict:
             d["netmask"] = netutil.validate_netmask(d["netmask"])
         except ValueError as e:
             raise ValidationError(str(e))
+        d["manage_lan"] = _bool(d["manage_lan"], p + "manage_lan")
+        if d["lan_interface"] == d["wan_interface"]:
+            raise ValidationError("lighting and internet interface must be different")
+        extra = d["extra_addresses"]
+        if isinstance(extra, str):
+            extra = [x for x in extra.replace(";", ",").replace(" ", ",").split(",") if x]
+        if not isinstance(extra, list):
+            raise ValidationError("extra addresses must be a list")
+        clean = []
+        for a in extra:
+            a = str(a).strip()
+            if "/" not in a:
+                raise ValidationError("extra address %r needs a prefix, e.g. %s/8" % (a, a))
+            try:
+                iface = ipaddress.IPv4Interface(a)
+            except ValueError:
+                raise ValidationError("invalid extra address %r (use e.g. 2.0.0.10/8)" % a)
+            if str(iface.ip) == d["server_ip"]:
+                raise ValidationError("extra address %s is the server IP" % iface.ip)
+            if iface.with_prefixlen not in clean:
+                clean.append(iface.with_prefixlen)
+        d["extra_addresses"] = clean
 
     elif name == "web":
         pin = _str(str(d["pin"]), p + "pin", 32)
@@ -234,8 +258,6 @@ def validate_section(name: str, data: dict) -> dict:
         if len(c) != 2 or not c.isalpha():
             raise ValidationError("wifi country must be a 2-letter code (e.g. DE)")
         d["country"] = c
-        d["wpa_supplicant_path"] = _str(d["wpa_supplicant_path"], p + "wpa_supplicant_path") \
-            or DEFAULT_CONFIG["wifi"]["wpa_supplicant_path"]
 
     return d
 
@@ -345,7 +367,11 @@ def validate_config(data: dict) -> dict:
     data = _merge_defaults(data, DEFAULT_CONFIG)
     cfg = {"version": CONFIG_VERSION}
     for s in SECTIONS:
-        cfg[s] = validate_section(s, data[s])
+        if not isinstance(data[s], dict):
+            raise ValidationError("section %s must be an object" % s)
+        # drop settings from older versions that no longer exist
+        known = {k: v for k, v in data[s].items() if k in DEFAULT_CONFIG[s]}
+        cfg[s] = validate_section(s, known)
     cfg["devices"] = []
     if not isinstance(data["devices"], list):
         raise ValidationError("devices must be a list")
