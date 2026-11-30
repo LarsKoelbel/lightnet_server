@@ -9,7 +9,7 @@ over the venue wifi, and a web UI on `http://10.0.0.2`.
 | Config save/load, backups, export/import | done |
 | Config-only mode | done |
 | DHCP server | done |
-| DNS server | UI preview only (settings are saved) |
+| DNS server (local hostnames, forwarding, cache, query log) | done |
 | Internet gateway with per-device access control and metering (nftables) | done |
 | Ethernet (eth0 address via NetworkManager, with rollback) | done |
 | WiFi (scan, connect, saved networks via NetworkManager) | done |
@@ -39,6 +39,8 @@ The default PIN is `1234`. Change it under Settings → Web interface.
 ```
 config/config.json   settings + devices (the file to back up / copy)
 config/leases.json   runtime lease state (live mode only)
+config/traffic.json  gateway traffic statistics
+config/dns_names.json  names looked up per device
 config/backups/      automatic rolling backups (newest 30)
 config/secret_key    session signing key
 ```
@@ -99,8 +101,28 @@ one step whenever devices or settings change. Nothing else in the firewall is to
 * When lightnet stops, the rules stay active. They're replaced on the next start, so an update
   restart doesn't interrupt the internet connection.
 
-Devices also need working DNS. Until the DNS server is implemented, set "Default DNS servers"
-to a public resolver (e.g. `1.1.1.1`) in the DHCP settings if devices should resolve names.
+## DNS
+
+lightnet answers DNS on the lighting interface (UDP and TCP port 53). DHCP hands out this server
+as DNS by default.
+
+* Local names: each device's custom hostname as `<hostname>.<domain>` (default `internal`), plus
+  the bare name if "bare names" is on. This server itself is `lightnet.internal`, so
+  `http://lightnet.internal` opens the UI. Extra records add aliases or names for gear that isn't
+  in the device list. Reverse lookups (IP to name) work for local names too.
+* Everything else is forwarded to the resolvers the WiFi connection got (or custom servers) and
+  cached according to the TTLs.
+* Nothing private is sent to the venue's DNS: unknown names under the local domain, single-label
+  names and reverse lookups for private addresses are answered locally.
+* No internet: devices get an immediate failure instead of a slow timeout.
+* Devices without internet access get "refused" for internet names (configurable). The attempt
+  is logged as blocked.
+* Query log: the DNS page shows recent queries. The device editor and the Gateway page show which
+  internet names each device looked up, which tells you *where* a device tried to go. The
+  per-device name statistics are saved in `config/dns_names.json`.
+
+Port 53 must be free on the Pi. Raspberry Pi OS doesn't run another DNS server by default; if
+the DNS page shows "cannot open port 53", check for dnsmasq or systemd-resolved.
 
 ## Software update
 

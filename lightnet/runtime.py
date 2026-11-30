@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 
 from . import __version__, netutil
 from .config import ConfigStore
 from .dhcp.leases import LeaseStore
 from .dhcp.server import DhcpService, pool_stats
+from .dns.querylog import QueryLog
+from .dns.server import (DnsLogic, DnsService, Forwarder, clean_upstreams,
+                         upstream_from_resolv_conf)
 from .events import events
 from .gateway import Gateway
 from .lan import LanManager
@@ -38,6 +42,13 @@ class Runtime:
         self.uplink = UplinkMonitor()
         self.gateway = Gateway(self.store, self.live, self.uplink,
                                os.path.join(self.config_dir, "traffic.json"))
+        self.qlog = QueryLog(os.path.join(self.config_dir, "dns_names.json") if self.live else None)
+        # config-only mode: local names only, nothing is forwarded to the network
+        forwarder = Forwarder(self.dns_upstreams, lambda: self.uplink.online) if self.live else None
+        self.dns_logic = DnsLogic(self.store, forwarder, self.qlog, self.internet_allowed)
+        self.dns = DnsService(self.store, self.dns_logic)
+        self._upstream_cache = (0.0, [])
+        self._housekeeping_stop = threading.Event()
         default_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.updater = Updater(self.store, install_dir or default_dir, self.live)
         self.started_at = time.time()
@@ -62,7 +73,13 @@ class Runtime:
         self.uplink.start()
         self.updater.start_auto_check()
         self.leases.load()
+        self.qlog.load()
         self.gateway.start()
+        if self.store.section("dns")["enabled"]:
+            self.dns.start()
+        else:
+            events.add("dns", "DNS server is disabled in the settings")
+        threading.Thread(target=self._housekeeping, name="housekeeping", daemon=True).start()
         if self.store.section("dhcp")["enabled"]:
             self.dhcp.start()
         else:
@@ -70,8 +87,11 @@ class Runtime:
 
     def stop(self):
         self.updater.stop()
+        self._housekeeping_stop.set()
         if self.live:
             self.uplink.stop()
+            self.dns.stop()
+            self._save_qlog()
             self.gateway.stop()
             self.dhcp.stop()
             self.leases.save(force=True)
@@ -84,6 +104,15 @@ class Runtime:
         self.gateway.on_config_change(sections)
         if "wifi" in sections:
             self.wifi.apply_country(self.store.section("wifi")["country"])
+        if sections & {"dns", "network"}:
+            self._upstream_cache = (0.0, [])
+            if self.store.section("dns")["enabled"]:
+                if "network" in sections or self.dns.state != "running":
+                    self.dns.restart()
+            elif self.dns.state == "running":
+                self.dns.stop()
+        if "dns" in sections and self.dns_logic.forwarder:
+            self.dns_logic.forwarder.cache.clear()
         if sections & {"network", "dhcp"}:
             if self.store.section("dhcp")["enabled"]:
                 if sections & {"network"} or self.dhcp.state != "running":
@@ -95,10 +124,6 @@ class Runtime:
     # -- status ----------------------------------------------------------------
     def service_status(self):
         cfg = self.store.get()
-
-        def planned(section):
-            return {"state": "not_implemented", "enabled": cfg[section]["enabled"],
-                    "detail": "coming in a later step"}
 
         if not self.live:
             dhcp = {"state": "config_only", "enabled": cfg["dhcp"]["enabled"],
@@ -121,7 +146,58 @@ class Runtime:
                 wifi = {"state": "disabled", "enabled": False, "detail": "radio off"}
             else:
                 wifi = {"state": "stopped", "enabled": True, "detail": dev.get("state", "not connected")}
-        return {"dhcp": dhcp, "dns": planned("dns"), "gateway": self.gateway.status(), "wifi": wifi}
+        if not self.live:
+            dns = {"state": "config_only", "enabled": cfg["dns"]["enabled"],
+                   "detail": "not started (config-only mode)"}
+        elif not cfg["dns"]["enabled"]:
+            detail = "disabled in settings"
+            if cfg["dhcp"]["offer_dns"] and cfg["network"]["server_ip"] in cfg["dhcp"]["dns_servers"]:
+                detail += " - but DHCP still tells devices to use this server for DNS"
+            dns = {"state": "disabled", "enabled": False, "detail": detail}
+        else:
+            dns = dict(self.dns.status(), enabled=True)
+        return {"dhcp": dhcp, "dns": dns, "gateway": self.gateway.status(), "wifi": wifi}
+
+    # -- dns helpers -------------------------------------------------------------
+    def internet_allowed(self, ip):
+        """Would traffic from this lighting-network address be let out by the gateway?"""
+        cfg = self.store.get()
+        if not cfg["gateway"]["enabled"]:
+            return False
+        dev = next((d for d in cfg["devices"] if d["ip"] == ip), None)
+        return dev["allow_internet"] if dev else cfg["gateway"]["allow_unlisted"]
+
+    def dns_upstreams(self):
+        """Upstream resolvers: custom list, or the ones the WAN side got (cached 30 s)."""
+        ts, cached = self._upstream_cache
+        if time.time() - ts < 30:
+            return cached
+        cfg = self.store.get()
+        net = cfg["network"]
+        own = {net["server_ip"]} | {a.split("/")[0] for a in net["extra_addresses"]}
+        if cfg["dns"]["upstream_mode"] == "custom":
+            cands = cfg["dns"]["upstream_servers"]
+        else:
+            cands = []
+            if self.live and self.nm.available():
+                try:
+                    cands += self.nm.device_show(net["wan_interface"])["dns"]
+                except Exception:
+                    pass
+            cands += upstream_from_resolv_conf()
+        result = clean_upstreams(cands, own)
+        self._upstream_cache = (time.time(), result)
+        return result
+
+    def _save_qlog(self):
+        try:
+            self.qlog.save()
+        except OSError as e:
+            events.add("dns", "could not save the query log: %s" % e, "error")
+
+    def _housekeeping(self):
+        while not self._housekeeping_stop.wait(60):
+            self._save_qlog()
 
     def interfaces(self):
         net = self.store.section("network")

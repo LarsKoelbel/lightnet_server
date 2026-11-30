@@ -239,10 +239,14 @@ const FIELDS = {
   dns: [
     { k: "enabled", label: "DNS server", type: "bool", text: "enabled" },
     { k: "domain", label: "Local domain", type: "text", help: "Custom hostnames resolve as <hostname>.<domain>, e.g. foh.internal" },
+    { k: "server_hostname", label: "Name of this server", type: "text", help: "e.g. lightnet -> lightnet.internal opens this web UI. Empty = no name." },
     { k: "resolve_bare_names", label: "Bare names", type: "bool", text: "also resolve names without the domain (e.g. 'foh')" },
+    { k: "extra_records", label: "Extra records", type: "records", help: "Additional names, e.g. aliases or gear that is not in the device list. A name without dots gets the local domain." },
+    { k: "forward_for_blocked", label: "Devices without internet", type: "bool", text: "still resolve internet names for them", help: "Off: they get 'refused' and the attempt shows up as blocked." },
+    { k: "log_queries", label: "Query log", type: "bool", text: "log which names each device looks up" },
     { k: "upstream_mode", label: "Upstream DNS", type: "select", options: [["auto", "automatic (from the internet interface)"], ["custom", "custom servers"]] },
     { k: "upstream_servers", label: "Custom upstream servers", type: "iplist", help: "Used when upstream mode is 'custom'." },
-    { k: "ttl", label: "TTL for local names", type: "int", help: "Seconds." },
+    { k: "ttl", label: "TTL for local names", type: "int", help: "Seconds devices may cache local answers." },
   ],
   gateway: [
     { k: "enabled", label: "Internet gateway", type: "bool", text: "enabled (share the internet connection)" },
@@ -284,12 +288,23 @@ function fieldInput(sec, f, v) {
       return `<input id="${id}" type="number" value="${esc(v)}">`;
     case "secret":
       return `<input id="${id}" type="password" autocomplete="new-password" value="${esc(v)}" placeholder="not set">`;
+    case "records":
+      return `<div id="${id}" class="ranges">${(v || []).map(recordRow).join("")}
+        <button type="button" class="btn small" data-add-record="${id}">+ add record</button></div>`;
     case "ranges":
       return `<div id="${id}" class="ranges">${(v || []).map(rangeRow).join("")}
         <button type="button" class="btn small" data-add-range="${id}">+ add range</button></div>`;
     default:
       return `<input id="${id}" value="${esc(v)}" ${f.type === "ip" ? 'class="mono"' : ""}>`;
   }
+}
+
+function recordRow(r = {}) {
+  return `<div class="ranges-row records-row">
+    <input class="mono" placeholder="name" data-rec="name" value="${esc(r.name || "")}">
+    <input class="mono" placeholder="IP address" data-rec="ip" value="${esc(r.ip || "")}">
+    <span></span>
+    <button type="button" class="btn small ghost" data-del-range>✕</button></div>`;
 }
 
 function rangeRow(r = {}) {
@@ -319,8 +334,13 @@ function collectSection(sec, form) {
     else if (f.type === "int") out[f.k] = el.value === "" ? null : Number(el.value);
     else if (f.type === "duration") out[f.k] = parseDuration(el.value);
     else if (f.type === "iplist") out[f.k] = el.value.split(/[,;\s]+/).filter(Boolean);
-    else if (f.type === "ranges") {
-      out[f.k] = $$(".ranges-row", el).map((row) => ({
+    else if (f.type === "records") {
+      out[f.k] = $$(".records-row", el).map((row) => ({
+        name: $('[data-rec="name"]', row).value.trim(),
+        ip: $('[data-rec="ip"]', row).value.trim(),
+      })).filter((r) => r.name || r.ip);
+    } else if (f.type === "ranges") {
+      out[f.k] = $$(".ranges-row:not(.records-row)", el).map((row) => ({
         start: $('[data-r="start"]', row).value.trim(),
         end: $('[data-r="end"]', row).value.trim(),
         note: $('[data-r="note"]', row).value.trim(),
@@ -335,6 +355,8 @@ function bindSectionForms(root, after) {
     form.addEventListener("click", (e) => {
       const add = e.target.closest("[data-add-range]");
       if (add) add.insertAdjacentHTML("beforebegin", rangeRow());
+      const addRec = e.target.closest("[data-add-record]");
+      if (addRec) addRec.insertAdjacentHTML("beforebegin", recordRow());
       const del = e.target.closest("[data-del-range]");
       if (del) del.parentElement.remove();
     });
@@ -354,16 +376,11 @@ function bindSectionForms(root, after) {
 
 async function loadSettings() { S.settings = await api("GET", "/api/settings"); return S.settings; }
 
-function notImplemented(what) {
-  return `<div class="banner info"><b>Preview.</b> ${esc(what)} is not implemented yet. The settings on this
-    page are real and saved, but nothing is applied to the network yet.</div>`;
-}
-
 /* ------------------------------------------------------------------ pages */
 
 const STATE_BADGE = {
   running: ["ok", "running"], stopped: ["", "stopped"], error: ["bad", "error"],
-  disabled: ["", "disabled"], config_only: ["warn", "not started"], not_implemented: ["info", "planned"],
+  disabled: ["", "disabled"], config_only: ["warn", "not started"],
 };
 function serviceBadge(s) {
   const [cls, text] = STATE_BADGE[s.state] || ["", s.state];
@@ -384,8 +401,8 @@ PAGES.dashboard = {
     const sv = st.services;
     const leased = S.devices.filter((d) => d.lease && d.lease.state === "bound").length;
     const blocked = S.devices.filter((d) => !d.allow_internet).length;
-    const used = st.pool.size - st.pool.free;
-    const pct = st.pool.size ? Math.min(100, (100 * used) / st.pool.size) : 0;
+    const used = st.pool.assigned_in_pool;
+    const pct = st.pool.usable ? Math.min(100, (100 * used) / st.pool.usable) : 0;
     const iface = (i) => live
       ? `<span class="mono">${esc(i.name)}</span> ${i.up ? '<span class="badge ok">up</span>' : '<span class="badge bad">down</span>'}
          <span class="mono">${esc(i.ip || "no address")}</span>`
@@ -413,7 +430,8 @@ PAGES.dashboard = {
           </div></div>
         <div class="card"><h2>DHCP pool</h2>
           <div class="bar"><div style="width:${pct}%"></div></div>
-          <div class="muted">${used} of ${st.pool.size} used · ${st.pool.free} free · ${st.pool.assigned_in_pool} devices in pool</div>
+          <div class="muted">${used} of ${st.pool.usable} addresses assigned · ${st.pool.free} free
+            <span class="small">(range: ${st.pool.size} addresses incl. excluded/skipped)</span></div>
         </div>
         ${st.conflicts.length ? `<div class="card wide"><div class="row"><h2>Address conflicts</h2><span class="spacer"></span>
             <button class="btn small" id="clear-conflicts">Clear</button></div>
@@ -659,6 +677,7 @@ function openDevice(dev, prefill) {
       <span>Last seen</span><span>${live && l ? fmtTime(l.last_seen) : "—"}</span>
       <span>Internet usage</span><span>${live && d.traffic ? `today ↑ ${fmtBytes(d.traffic.today_up)} ↓ ${fmtBytes(d.traffic.today_down)} · total ↑ ${fmtBytes(d.traffic.up)} ↓ ${fmtBytes(d.traffic.down)}${d.traffic.blocked ? ` · <span class="lvl-warn">${d.traffic.blocked} blocked packets</span>` : ""}` : "—"}</span>
       <span>Added</span><span>${esc(d.created || "")} (${d.source === "dhcp" ? "automatically" : "manually"})</span>
+      <span>Looked up</span><span id="m-names">${live ? '<span class="muted">…</span>' : "—"}</span>
     </div></div>`}
     <form id="dev-form" class="form">
       <label>Name</label><div><input id="d-name" value="${esc(d.internal_name)}" placeholder="${esc(d.own_name || "e.g. FOH grandMA3")}">
@@ -686,6 +705,18 @@ function openDevice(dev, prefill) {
       ${isNew ? "" : '<button class="btn danger" id="d-del">Delete</button>'}
     </div>`);
   $$("[data-close]", m).forEach((b) => b.onclick = closeModal);
+  if (!isNew && live) {
+    api("GET", "/api/dns/names?limit=8&key=" + encodeURIComponent("dev:" + d.id)).then((rows) => {
+      const el = $("#m-names");
+      if (!el) return;
+      el.innerHTML = rows.length
+        ? rows.map((r) => `<span class="mono">${esc(r.name)}</span> <span class="muted">${r.count}×</span>`).join(", ")
+          + ` <a href="javascript:void 0" id="m-names-all">all…</a>`
+        : '<span class="muted">no internet names yet</span>';
+      const all = $("#m-names-all");
+      if (all) all.onclick = () => namesModal("dev:" + d.id, devName(d));
+    }).catch(() => {});
+  }
   if (!isNew) $("#m-ping", m).onclick = (e) => { if (e.target.closest("[data-ping]")) pingDevice(d.id); };
   $("#d-next", m).onclick = async () => {
     const r = await api("GET", "/api/dhcp/next-ip");
@@ -724,24 +755,133 @@ function openDevice(dev, prefill) {
   (isNew ? $("#d-mac") : $("#d-name")).focus();
 }
 
-/* ---- DNS (preview) */
+/* ---- DNS */
+const DNS_RESULT_CLS = { local: "ok", forwarded: "", cached: "", nxdomain: "", blocked: "bad", servfail: "bad",
+  offline: "warn", "no upstream": "warn", refused: "bad", "not forwarded": "" };
+
+function namesModal(key, title) {
+  openModal(`<div class="modal-head"><h2>Looked-up names: ${esc(title)}</h2><span class="spacer"></span>
+      <button class="btn ghost small" data-close>✕</button></div>
+    <div class="muted small" style="margin-bottom:8px">Internet names this client asked the DNS server for (most frequent first).</div>
+    <div id="names-list" class="muted">loading…</div>`);
+  $$("[data-close]").forEach((b) => b.onclick = closeModal);
+  api("GET", "/api/dns/names?key=" + encodeURIComponent(key)).then((rows) => {
+    const el = $("#names-list");
+    if (el) el.outerHTML = namesTable(rows);
+  }).catch((err) => toast(err.message, "error"));
+}
+
+function namesTable(rows) {
+  if (!rows.length) return '<div class="placeholder">No internet names looked up yet.</div>';
+  return `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Lookups</th><th>Blocked</th><th>Last</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr><td class="mono small">${esc(r.name)}</td><td>${r.count}</td>
+      <td class="${r.blocked ? "lvl-warn" : "muted"}">${r.blocked || ""}</td><td class="muted small">${ago(r.last)}</td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+
 PAGES.dns = {
+  data: null,
+  queries: [],
+  filter: { q: "", hideLocal: true, onlyBlocked: false },
   async enter() {
-    await Promise.all([loadSettings(), PAGES.devices.load()]);
-    const st = S.settings;
-    const named = S.devices.filter((d) => d.hostname).sort((a, b) => a.hostname.localeCompare(b.hostname));
-    $("#page").innerHTML = `<h1>DNS</h1>${notImplemented("The DNS server")}
+    const st = await loadSettings();
+    const live = S.status.mode === "live";
+    $("#page").innerHTML = `<h1>DNS</h1>
       <div class="grid">
+        <div class="card"><h2>Status</h2><div id="dns-status"></div></div>
+        <div class="card"><h2>Look up a name</h2>
+          <form id="dns-test" class="input-group">
+            <input id="dns-test-name" placeholder="e.g. foh, foh.${esc(st.dns.domain)}, ${live ? "example.com, " : ""}10.0.0.2">
+            <select id="dns-test-type" style="width:auto"><option>A</option><option>AAAA</option><option>PTR</option><option>MX</option><option>TXT</option></select>
+            <button class="btn primary">Look up</button></form>
+          <div id="dns-test-out" style="margin-top:10px"></div>
+          ${live ? "" : '<div class="muted small" style="margin-top:8px">Config-only mode: only local names are answered, nothing is sent to the network.</div>'}
+        </div>
         <div class="card wide"><h2>Local names</h2>
-          <div class="muted small" style="margin-bottom:10px">Derived from the hostnames set on the devices. Everything else will be forwarded upstream.</div>
-          <div class="table-wrap"><table><thead><tr><th>Name</th>${st.dns.resolve_bare_names ? "<th>Also</th>" : ""}<th>Address</th><th>Device</th></tr></thead><tbody>
-          ${named.length ? named.map((d) => `<tr><td class="mono">${esc(d.effective.fqdn)}</td>${st.dns.resolve_bare_names ? `<td class="mono muted">${esc(d.hostname)}</td>` : ""}
-            <td class="mono">${esc(d.ip)}</td><td>${esc(devName(d))}</td></tr>`).join("")
-            : `<tr><td colspan="4" class="empty">No device has a hostname yet. Set one in the device editor.</td></tr>`}
-          </tbody></table></div></div>
+          <div class="muted small" style="margin-bottom:8px">From the device hostnames, this server's name and the extra records below.
+            ${st.dns.resolve_bare_names ? `Also resolvable without <span class="mono">.${esc(st.dns.domain)}</span>.` : ""}</div>
+          <div id="dns-records"></div></div>
+        <div class="card wide">
+          <div class="row"><h2>Recent queries</h2><span class="spacer"></span>
+            <button class="btn small danger" id="dns-reset">Clear log</button></div>
+          <div class="toolbar">
+            <input class="search" id="dns-q" placeholder="Filter by name or client…" value="${esc(this.filter.q)}">
+            <label class="row small"><input type="checkbox" id="dns-hide-local" ${this.filter.hideLocal ? "checked" : ""}> hide local names</label>
+            <label class="row small"><input type="checkbox" id="dns-blocked" ${this.filter.onlyBlocked ? "checked" : ""}> only blocked / failed</label>
+          </div>
+          <div id="dns-queries"></div></div>
         <div class="card wide"><h2>Settings</h2>${sectionForm("dns", st.dns)}</div>
       </div>`;
-    bindSectionForms($("#page"), () => this.enter());
+    bindSectionForms($("#page"), () => this.refresh());
+    $("#dns-q").oninput = (e) => { this.filter.q = e.target.value; this.renderQueries(); };
+    $("#dns-hide-local").onchange = (e) => { this.filter.hideLocal = e.target.checked; this.renderQueries(); };
+    $("#dns-blocked").onchange = (e) => { this.filter.onlyBlocked = e.target.checked; this.renderQueries(); };
+    $("#dns-reset").onclick = async () => {
+      if (!confirm("Clear the query log and the per-device name statistics?")) return;
+      await api("POST", "/api/dns/reset-log");
+      this.refresh();
+    };
+    $("#dns-test").onsubmit = async (e) => {
+      e.preventDefault();
+      const out = $("#dns-test-out");
+      out.innerHTML = '<span class="muted">looking up…</span>';
+      try {
+        const r = await api("POST", "/api/dns/test", { name: $("#dns-test-name").value, type: $("#dns-test-type").value });
+        const ok = r.rcode === "NOERROR";
+        out.innerHTML = `<div><span class="badge ${ok ? (r.answers.length ? "ok" : "") : "bad"}">${esc(r.rcode)}</span>
+          ${r.authoritative ? '<span class="muted small">local answer</span>' : ""}
+          ${!ok && r.local_only ? '<span class="muted small">(public names are not resolved in config-only mode)</span>' : ""}
+          ${ok && !r.answers.length ? '<span class="muted small">name exists, but has no record of this type</span>' : ""}</div>
+          ${r.answers.map((a) => `<div class="mono small">${esc(a.type)} ${esc(a.data)} <span class="muted">ttl ${a.ttl}</span></div>`).join("")}`;
+      } catch (err) { out.innerHTML = `<span class="error-text">${esc(err.message)}</span>`; }
+    };
+    $("#dns-queries").onclick = (e) => {
+      const n = e.target.closest("[data-names]");
+      if (n) namesModal(n.dataset.names, n.dataset.title);
+    };
+    await this.refresh();
+  },
+  async refresh() {
+    const [data, queries] = await Promise.all([api("GET", "/api/dns"), api("GET", "/api/dns/queries?limit=500")]);
+    this.data = data;
+    this.queries = queries;
+    this.render();
+  },
+  render() {
+    if (!$("#dns-status")) return;
+    const d = this.data, s = d.status, st = s.stats;
+    const live = S.status.mode === "live";
+    setHTML($("#dns-status"), `<div class="kv">
+      <span>DNS server</span><span>${serviceBadge(s)} <span class="muted small">${esc(s.detail || "")}</span></span>
+      <span>Upstream</span><span class="mono">${live ? esc(d.upstreams.join(", ") || "none found") : "—"}
+        <span class="muted small">(${d.upstream_mode === "auto" ? "from the internet interface" : "custom"})</span></span>
+      <span>Internet</span><span>${live ? uplinkBadge(S.status.uplink) : '<span class="muted">not checked</span>'}</span>
+      ${st ? `<span>Queries</span><span>${st.queries} <span class="muted small">· ${st.local} local · ${st.forwarded} forwarded ·
+        ${st.cached} from cache · ${st.blocked} blocked · ${st.failed} failed</span></span>` : ""}
+    </div>`);
+    setHTML($("#dns-records"), d.records.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Address</th><th>Source</th></tr></thead><tbody>
+      ${d.records.map((r) => `<tr><td class="mono">${esc(r.name)}</td><td class="mono">${esc(r.ip)}</td><td class="muted">${esc(r.source)}</td></tr>`).join("")}
+      </tbody></table></div>` : '<div class="placeholder">No local names yet. Give devices a hostname in the device editor.</div>');
+    this.renderQueries();
+  },
+  renderQueries() {
+    const el = $("#dns-queries");
+    if (!el) return;
+    const live = S.status.mode === "live";
+    if (!live) { setHTML(el, '<div class="placeholder">The DNS server does not run in config-only mode.</div>'); return; }
+    const f = this.filter, q = f.q.toLowerCase();
+    const rows = this.queries.filter((r) => {
+      if (f.hideLocal && (r.result === "local" || r.result === "nxdomain")) return false;
+      if (f.onlyBlocked && !["blocked", "servfail", "offline", "no upstream", "refused"].includes(r.result)) return false;
+      return !q || [r.name, r.client, r.label].some((x) => (x || "").toLowerCase().includes(q));
+    }).slice(0, 300);
+    setHTML(el, rows.length ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Client</th><th>Name</th><th>Type</th><th>Result</th></tr></thead><tbody>
+      ${rows.map((r) => `<tr><td class="small muted" style="white-space:nowrap">${new Date(r.time * 1000).toLocaleTimeString()}</td>
+        <td><a href="javascript:void 0" data-names="${esc(r.key)}" data-title="${esc(r.label || r.client)}" title="all names of this client">${esc(r.label || r.client)}</a>
+          ${r.label ? `<span class="muted small mono">${esc(r.client)}</span>` : ""}</td>
+        <td class="mono small">${esc(r.name)}</td><td class="small muted">${esc(r.type)}</td>
+        <td><span class="badge ${DNS_RESULT_CLS[r.result] || ""}">${esc(r.result)}</span></td></tr>`).join("")}
+      </tbody></table></div>` : '<div class="placeholder">No queries match.</div>');
   },
 };
 
@@ -796,6 +936,8 @@ PAGES.gateway = {
         this.refresh();
         return;
       }
+      const nm = e.target.closest("[data-names]");
+      if (nm) { namesModal(nm.dataset.names, nm.dataset.title); return; }
       const add = e.target.closest("[data-add-ip]");
       if (add) {
         if (!S.settings) await loadSettings();
@@ -858,6 +1000,7 @@ PAGES.gateway = {
           name = `<span class="muted">${esc(r.label)}${r.kind === "deleted" ? " (deleted)" : ""}</span>`;
           access = "";
         }
+        if (live && r.kind !== "other") name += ` <a href="javascript:void 0" class="small" data-names="${esc(r.key)}" data-title="${esc(r.label || r.ip)}" title="names this client looked up">names</a>`;
         const last = Math.max(r.last_active || 0, r.last_blocked || 0);
         return `<tr><td>${name}</td><td class="mono">${esc(r.ip)}</td><td>${access}</td>
           <td class="small">${v(r.rate.up || r.rate.down ? `${fmtRate(r.rate.up)} / ${fmtRate(r.rate.down)}` : "—")}</td>
@@ -1233,7 +1376,7 @@ PAGES.log = {
       <div class="toolbar">
         <input class="search" id="log-q" placeholder="Filter…" value="${esc(f.q)}">
         <select id="log-src" style="width:auto"><option value="">all sources</option>
-          ${["system", "config", "devices", "dhcp", "gateway", "network", "wifi", "uplink", "update", "web"].map((s) => `<option ${f.source === s ? "selected" : ""}>${s}</option>`).join("")}</select>
+          ${["system", "config", "devices", "dhcp", "dns", "gateway", "network", "wifi", "uplink", "update", "web"].map((s) => `<option ${f.source === s ? "selected" : ""}>${s}</option>`).join("")}</select>
         <label class="row small"><input type="checkbox" id="log-debug" ${f.debug ? "checked" : ""}> show offers &amp; renewals</label>
         <span class="spacer"></span><span class="muted small">since server start, newest first</span>
       </div>

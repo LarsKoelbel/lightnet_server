@@ -53,7 +53,9 @@ def pool_stats(cfg: dict) -> dict:
     free = 0
     for _ in free_addresses(cfg):
         free += 1
-    return {"size": hi - lo + 1, "assigned_in_pool": in_pool, "free": free}
+    # usable = what can actually be handed out (without excluded ranges / skipped .0 and .255)
+    return {"size": hi - lo + 1, "assigned_in_pool": in_pool, "free": free,
+            "usable": free + in_pool}
 
 
 # ---------------------------------------------------------------------------

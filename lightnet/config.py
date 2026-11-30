@@ -63,7 +63,11 @@ DEFAULT_CONFIG = {
     "dns": {
         "enabled": True,
         "domain": "internal",
+        "server_hostname": "lightnet",  # name of this server, e.g. lightnet.internal ("" = none)
         "resolve_bare_names": True,     # "foh" resolves as well as "foh.internal"
+        "extra_records": [],            # [{"name": "alias" or "full.name", "ip": ip}]
+        "forward_for_blocked": False,   # resolve public names for devices without internet access
+        "log_queries": True,            # keep a log of queried names per device
         "upstream_mode": "auto",        # auto = resolvers of the WAN side, custom = list below
         "upstream_servers": [],
         "ttl": 60,
@@ -248,8 +252,34 @@ def validate_section(name: str, data: dict) -> dict:
         d["excluded_ranges"] = ranges
 
     elif name == "dns":
-        d["enabled"] = _bool(d["enabled"], p + "enabled")
-        d["resolve_bare_names"] = _bool(d["resolve_bare_names"], p + "resolve_bare_names")
+        for k in ("enabled", "resolve_bare_names", "forward_for_blocked", "log_queries"):
+            d[k] = _bool(d[k], p + k)
+        sh = _str(d["server_hostname"], p + "server_hostname", 63)
+        if sh:
+            try:
+                sh = netutil.validate_hostname(sh)
+            except ValueError as e:
+                raise ValidationError(str(e))
+        d["server_hostname"] = sh
+        if not isinstance(d["extra_records"], list):
+            raise ValidationError("extra records must be a list")
+        recs, seen = [], set()
+        for r in d["extra_records"]:
+            if not isinstance(r, dict):
+                raise ValidationError("extra record must be an object")
+            name = _str(r.get("name"), "record name", 253).lower().strip(".")
+            try:
+                if "." in name:
+                    netutil.validate_domain(name)
+                else:
+                    netutil.validate_hostname(name)
+            except ValueError as e:
+                raise ValidationError("record %r: %s" % (name, e))
+            if name in seen:
+                raise ValidationError("record %r is defined twice" % name)
+            seen.add(name)
+            recs.append({"name": name, "ip": _ip(r.get("ip"), "record %s" % name)})
+        d["extra_records"] = recs
         try:
             d["domain"] = netutil.validate_domain(d["domain"])
         except ValueError as e:

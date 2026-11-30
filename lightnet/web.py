@@ -276,6 +276,59 @@ def create_app(rt: Runtime) -> Flask:
             rt.uplink.check_now()
         return jsonify(rt.uplink.status() if rt.live else None)
 
+    # -- dns -------------------------------------------------------------------
+    @app.get("/api/dns")
+    def dns_info():
+        st = rt.service_status()["dns"]
+        return jsonify(status=st, records=rt.dns_logic.table().records(),
+                       upstreams=rt.dns_upstreams() if rt.live else [],
+                       upstream_mode=rt.store.section("dns")["upstream_mode"])
+
+    @app.get("/api/dns/queries")
+    def dns_queries():
+        key = request.args.get("key") or None
+        return jsonify(rt.qlog.recent(limit=request.args.get("limit", 300, type=int), key=key))
+
+    @app.get("/api/dns/names")
+    def dns_names():
+        key = request.args.get("key", "")
+        return jsonify(rt.qlog.top(key, limit=request.args.get("limit", 50, type=int)))
+
+    @app.post("/api/dns/test")
+    def dns_test():
+        import random
+        import struct as _struct
+        from .dns import message as M
+        d = body()
+        name = str(d.get("name", "")).strip().strip(".")
+        qtype = {"A": M.A, "AAAA": M.AAAA, "PTR": M.PTR, "MX": M.MX, "TXT": M.TXT,
+                 "CNAME": M.CNAME}.get(str(d.get("type", "A")).upper(), M.A)
+        if not name or len(name) > 253:
+            raise ValidationError("enter a name to look up")
+        if qtype == M.PTR and "in-addr.arpa" not in name:
+            try:
+                name = ".".join(reversed(str(netutil.parse_ip(name)).split("."))) + ".in-addr.arpa"
+            except ValueError:
+                raise ValidationError("for a reverse lookup enter an IPv4 address")
+        try:
+            query = (_struct.pack("!HHHHHH", random.randint(0, 0xFFFF), M.RD, 1, 0, 0, 0)
+                     + M.encode_name(name) + _struct.pack("!HH", qtype, 1))
+        except (ValueError, UnicodeError):
+            raise ValidationError("invalid name")
+        # asked as this server itself: always allowed, not logged
+        resp = rt.dns_logic.resolve(query, rt.store.section("network")["server_ip"], udp=False,
+                                    log=False)
+        out = M.describe_response(resp)
+        out["name"] = name
+        out["local_only"] = rt.dns_logic.forwarder is None
+        return jsonify(out)
+
+    @app.post("/api/dns/reset-log")
+    def dns_reset_log():
+        rt.qlog.reset()
+        events.add("dns", "query log cleared")
+        return jsonify(ok=True)
+
     # -- gateway ---------------------------------------------------------------
     @app.get("/api/gateway")
     def gateway_report():
