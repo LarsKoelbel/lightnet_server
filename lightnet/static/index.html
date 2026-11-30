@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lightnet</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%23f5a524'/></svg>">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div id="login" class="login" hidden>
+  <form id="login-form" class="login-box" autocomplete="off">
+    <div class="brand big"><span class="dot"></span>lightnet</div>
+    <label for="pin">PIN</label>
+    <input id="pin" type="password" inputmode="numeric" autofocus>
+    <button class="btn primary" type="submit">Log in</button>
+    <div id="login-error" class="error-text"></div>
+  </form>
+</div>
+
+<div id="app" class="app" hidden>
+  <nav class="nav">
+    <div class="brand"><span class="dot"></span>lightnet</div>
+    <a href="#/dashboard" data-page="dashboard">Dashboard</a>
+    <a href="#/devices" data-page="devices">Devices <span class="nav-sub">DHCP</span></a>
+    <a href="#/dns" data-page="dns">DNS</a>
+    <a href="#/gateway" data-page="gateway">Gateway</a>
+    <a href="#/wifi" data-page="wifi">WiFi</a>
+    <a href="#/settings" data-page="settings">Settings</a>
+    <a href="#/log" data-page="log">Log</a>
+    <div class="nav-foot">
+      <div id="mode-badge"></div>
+      <button id="logout" class="btn ghost small">Log out</button>
+    </div>
+  </nav>
+  <main>
+    <div id="banner"></div>
+    <div id="page"></div>
+  </main>
+</div>
+
+<div id="modal-root"></div>
+<div id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

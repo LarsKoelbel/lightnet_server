@@ -1,0 +1,15 @@
+[Unit]
+Description=lightnet - lighting network management (DHCP/DNS/gateway/web UI)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/lightnet
+ExecStart=/usr/bin/python3 /opt/lightnet/run.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
