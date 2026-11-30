@@ -65,12 +65,13 @@ def main():
         raise KeyboardInterrupt
 
     def restart():
-        """Called by the updater: stop the web server; main() then re-executes itself."""
+        """Called by the updater and the restart button: stop the web server; main() then re-executes itself."""
         restart_requested.append(True)
         import threading
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     rt.updater.restart = restart
+    rt.power.restart = restart
 
     signal.signal(signal.SIGTERM, shutdown)
     events.add("web", "web UI on http://%s:%d (%s mode)" % (host, port, rt.mode))

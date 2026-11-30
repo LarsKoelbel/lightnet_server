@@ -114,49 +114,58 @@ $("#logout").addEventListener("click", async () => {
 
 /* ------------------------------------------------------------------ shutdown / reboot */
 
-$("#power").addEventListener("click", () => {
-  const live = S.status && S.status.mode === "live";
-  openModal(`<div class="modal-head"><h2>Shut down the server</h2></div>
-    ${live ? `<p>Leases and statistics are saved, then the Pi shuts down cleanly. Do this before unplugging it,
-      so the SD card is not damaged.</p>
-      <p class="muted small">While it is off, devices keep their addresses until their lease runs out, but new devices
-      get no address, local names (DNS) do not resolve and there is no internet access via the gateway.
-      To switch it on again, unplug and reconnect the power.</p>
-      <div class="form-actions"><button class="btn danger" id="pw-shutdown">Shut down</button>
-        <button class="btn" id="pw-reboot">Reboot</button>
-        <button class="btn" onclick="closeModal()">Cancel</button></div>`
-    : `<p>Config-only mode: lightnet does not shut down or reboot this computer.</p>
-      <div class="form-actions"><button class="btn" onclick="closeModal()">Close</button></div>`}`);
-  if (!live) return;
-  $("#pw-shutdown").onclick = () => powerAction("shutdown");
-  $("#pw-reboot").onclick = () => powerAction("reboot");
+$("#power").addEventListener("click", async () => {
+  let pw;
+  try { pw = await api("GET", "/api/system/power"); } catch (err) { toast(err.message, "error"); return; }
+  const live = pw.live;
+  openModal(`<div class="modal-head"><h2>Restart or shut down</h2></div>
+    <div class="power-opts">
+      ${pw.can_restart ? `<div><button class="btn" id="pw-restart">Restart lightnet</button></div>
+        <div class="muted small">Restarts only the lightnet program (a few seconds). Use it if something seems stuck.
+        DHCP, DNS and the gateway are briefly unavailable; nothing else changes.</div>` : ""}
+      ${live ? `<div><button class="btn" id="pw-reboot">Restart Pi</button></div>
+        <div class="muted small">Restarts the whole Raspberry Pi (about a minute). Data is saved first.</div>
+        <div><button class="btn danger" id="pw-shutdown">Shut down Pi</button></div>
+        <div class="muted small">Saves data and switches the Pi off cleanly. Do this before unplugging it, so the SD card is
+        not damaged. To switch it on again, unplug and reconnect the power.</div>`
+      : `<div></div><div class="muted small">Config-only mode: lightnet does not restart or shut down this computer.</div>`}
+    </div>
+    ${live ? `<p class="muted small">While lightnet is not running, devices keep their addresses until their lease runs out, but
+      new devices get no address, local names (DNS) do not resolve and there is no internet access via the gateway.</p>` : ""}
+    <div class="form-actions"><button class="btn" onclick="closeModal()">Cancel</button></div>`);
+  const bind = (id, action) => { const b = $(id); if (b) b.onclick = () => powerAction(action, pw.instance); };
+  bind("#pw-restart", "restart");
+  bind("#pw-reboot", "reboot");
+  bind("#pw-shutdown", "shutdown");
 });
 
-async function powerAction(action) {
+async function powerAction(action, instance) {
   try { await api("POST", "/api/system/power", { action }); }
   catch (err) { toast(err.message, "error"); return; }
   stopPolling();
   const shutdown = action === "shutdown";
-  openModal(`<div class="modal-head"><h2>${shutdown ? "Shutting down…" : "Rebooting…"}</h2></div>
+  const title = { shutdown: "Shutting down…", reboot: "Restarting the Pi…", restart: "Restarting lightnet…" }[action];
+  const what = { shutdown: "Shutdown", reboot: "Restart", restart: "Restart" }[action];
+  openModal(`<div class="modal-head"><h2>${title}</h2></div>
     <p id="pw-info">Saving data and stopping services…</p>
     <p class="muted small" id="pw-time"></p>`);
   const started = Date.now();
+  const limit = action === "restart" ? 60000 : 300000;
   let downSince = 0;
-  const alive = async () => {
+  const check = async () => {
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), 3000);
     try {
       const r = await fetch("/api/system/power", { cache: "no-store", signal: ctl.signal });
-      return r.ok ? await r.json() : { state: "up" };  // 401 after reboot = up again
+      return r.ok ? await r.json() : { instance: "?" };  // e.g. 401: answering, but a new process
     } catch (e) { return null; } finally { clearTimeout(t); }
   };
   const set = (id, html) => { const el = $(id); if (el) el.innerHTML = html; };
   const poll = async () => {
-    const st = await alive();
-    const secs = Math.round((Date.now() - started) / 1000);
-    set("#pw-time", `${secs} s`);
-    if (st && st.state === "error") {
-      set("#pw-info", `<span class="error-text">${shutdown ? "Shutdown" : "Reboot"} failed: ${esc(st.error)}</span>`);
+    const st = await check();
+    set("#pw-time", `${Math.round((Date.now() - started) / 1000)} s`);
+    if (st && st.instance === instance && st.state === "error") {
+      set("#pw-info", `<span class="error-text">${what} failed: ${esc(st.error)}</span>`);
       set("#pw-time", "");
       startPolling();
       return;
@@ -164,7 +173,7 @@ async function powerAction(action) {
     if (!st && !downSince) downSince = Date.now();
     if (shutdown) {
       if (downSince && Date.now() - downSince > 15000) {
-        set("#pw-info", `<b>The server is off.</b> It is safe to unplug the Pi once its green LED has stopped
+        set("#pw-info", `<b>The Pi is off.</b> It is safe to unplug it once its green LED has stopped
           flashing (the red one stays on).`);
         set("#pw-time", "");
         return;
@@ -176,14 +185,16 @@ async function powerAction(action) {
         return;
       }
     } else {
-      if (downSince && st) { location.reload(); return; }
-      if (downSince) set("#pw-info", "Waiting for the Pi to start again (about a minute)…");
-      if (Date.now() - started > 300000) {
-        set("#pw-info", '<span class="error-text">The server did not come back within 5 minutes.</span>');
+      if (st && st.instance !== instance) { location.reload(); return; }  // a new process answers: back
+      if (downSince) set("#pw-info", action === "reboot" ? "Waiting for the Pi to start again (about a minute)…"
+        : "Waiting for lightnet to start again…");
+      if (Date.now() - started > limit) {
+        set("#pw-info", `<span class="error-text">lightnet did not come back within ${limit / 60000} minute${limit > 60000 ? "s" : ""}.
+          ${action === "restart" ? "Check it on the Pi with: journalctl -u lightnet" : ""}</span>`);
         return;
       }
     }
-    setTimeout(poll, 2000);
+    setTimeout(poll, 1500);
   };
   setTimeout(poll, 1500);
 }

@@ -140,13 +140,20 @@ The automatic check (every 6 h) only reports updates and never installs them. Fo
 repositories, enter a GitHub token with read access. It's sent as an HTTP header and never written
 into the git config. New system packages (apt) still have to be installed by hand.
 
-## Shutdown and reboot
+## Restart and shutdown
 
-**Shut down…** at the bottom of the sidebar first saves leases, traffic statistics and the DNS name
-log. It then runs `systemctl poweroff` (or `reboot`); if that fails, it falls back to `shutdown -h now` /
-`-r now`. The dialog says when it's safe to unplug: when the Pi's green LED has stopped flashing.
-To switch the Pi on again, reconnect the power. In config-only mode the button does nothing, so the
-computer you configure from is never shut down.
+**Restart / shut down…** at the bottom of the sidebar offers three choices:
+
+- **Restart lightnet** restarts only the lightnet program, the same way an update does (a few seconds).
+  Use it if something seems stuck. Everything is saved, and the browser stays logged in. This also
+  works in config-only mode.
+- **Restart Pi** saves leases, traffic statistics and the DNS name log, then runs `systemctl reboot`.
+- **Shut down Pi** saves the same data, then runs `systemctl poweroff`. The dialog tells you when it's
+  safe to unplug: when the green LED has stopped flashing. To switch the Pi on again, reconnect the
+  power.
+
+If `systemctl` fails, lightnet falls back to `shutdown -r now` / `shutdown -h now`. In config-only
+mode the computer you configure from is never restarted or shut down.
 
 ## Device groups
 

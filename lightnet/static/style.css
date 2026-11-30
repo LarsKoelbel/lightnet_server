@@ -189,3 +189,5 @@ tr.sub-row td { padding: 4px 10px 4px 34px; font-size: 11px; text-transform: upp
                 color: var(--muted); background: #1d2027; }
 .conn-chip { display: inline-block; font-size: 11px; font-weight: 500; padding: 0 6px; border-radius: 8px;
              margin-left: 6px; background: #12202e; color: var(--info); border: 1px solid #234766; }
+.power-opts { display: grid; grid-template-columns: max-content 1fr; gap: 14px 16px; align-items: center; margin: 4px 0 14px; }
+.power-opts .btn { width: 100%; }

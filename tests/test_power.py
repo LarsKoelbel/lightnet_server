@@ -96,6 +96,38 @@ class PowerTests(unittest.TestCase):
         self.assertEqual(rec.calls, [["systemctl", "poweroff"]])
 
 
+class RestartTests(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(power, "DELAY", 0.01)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_restart_only_lightnet(self):
+        done, rec = threading.Event(), Recorder()
+        pw = Power(False, run=rec, which=which_all, restart=done.set)  # also in config-only mode
+        self.assertTrue(pw.status()["can_restart"])
+        pw.request("restart")
+        self.assertTrue(done.wait(2))
+        self.assertEqual(rec.calls, [])  # the machine is not touched
+        self.assertEqual(pw.status()["state"], "restart")
+        with self.assertRaises(PowerError):
+            pw.request("restart")
+        live = Power(True, run=rec, which=which_all, restart=lambda: None)
+        live.request("restart")
+        with self.assertRaises(PowerError):  # no shutdown while restarting
+            live.request("shutdown")
+        self.assertEqual(rec.calls, [])
+
+    def test_restart_unavailable(self):
+        pw = Power(True)
+        self.assertFalse(pw.status()["can_restart"])
+        with self.assertRaises(PowerError):
+            pw.request("restart")
+
+    def test_instance_changes_per_start(self):
+        self.assertNotEqual(Power(True).status()["instance"], Power(True).status()["instance"])
+
+
 class PowerApiTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
