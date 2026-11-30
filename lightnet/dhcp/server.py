@@ -2,6 +2,7 @@
 socket thread (DhcpService), bound to the lighting network interface only."""
 from __future__ import annotations
 
+import concurrent.futures
 import socket
 import sys
 import threading
@@ -72,6 +73,21 @@ class DhcpLogic:
         self.server_mac = server_mac
         # probe(ip) -> True if the address is already in use on the wire
         self.probe = probe or (lambda ip: False)
+        self._reserved = set()          # addresses currently being probed for a new device
+        self._reserve_lock = threading.Lock()
+
+    def needs_allocation(self, req) -> bool:
+        """True for a DISCOVER from an unknown device that needs a (slow) ARP-probed address.
+        The service handles these in the background so known devices are never delayed."""
+        if req.msg_type != P.DISCOVER or req.op != P.BOOTREQUEST:
+            return False
+        d = self.store.section("dhcp")
+        if not (d["serve_unknown"] and d["conflict_check"]):
+            return False
+        try:
+            return self.store.device_by_mac(req.mac) is None
+        except ValueError:
+            return False
 
     # -- helpers ---------------------------------------------------------------
     def _options(self, reply: P.DhcpPacket, cfg: dict, dev: dict, with_lease=True):
@@ -115,25 +131,33 @@ class DhcpLogic:
     def _allocate(self, mac, own_name):
         """Pick a free pool address for an unknown device and register it."""
         for _attempt in range(20):
+            existing = self.store.device_by_mac(mac)
+            if existing:
+                return existing  # registered meanwhile (e.g. retransmitted DISCOVER)
             cfg = self.store.get()
-            if cfg["dhcp"]["conflict_check"]:
-                candidates = free_addresses(cfg, self.leases.conflicts())
-            else:
-                candidates = free_addresses(cfg)
-            ip = next(candidates, None)
-            if ip is None:
-                return None
-            if cfg["dhcp"]["conflict_check"] and self.probe(ip):
-                self.leases.add_conflict(ip)
-                events.add("dhcp", "%s is already in use by a host without lease (ARP), "
-                           "skipping it" % ip, "warn", ip=ip)
-                continue
+            with self._reserve_lock:
+                skip = set(self._reserved)
+                if cfg["dhcp"]["conflict_check"]:
+                    skip |= self.leases.conflicts()
+                ip = next(free_addresses(cfg, skip), None)
+                if ip is None:
+                    return None
+                self._reserved.add(ip)
             try:
-                dev, _ = self.store.add_device({"mac": mac, "ip": ip, "own_name": own_name},
-                                               source="dhcp")
-                return dev
-            except ValidationError:
-                continue  # raced with an edit in the UI - try again
+                if cfg["dhcp"]["conflict_check"] and self.probe(ip):
+                    self.leases.add_conflict(ip)
+                    events.add("dhcp", "%s is already in use by a host without lease (ARP), "
+                               "skipping it" % ip, "warn", ip=ip)
+                    continue
+                try:
+                    dev, _ = self.store.add_device({"mac": mac, "ip": ip, "own_name": own_name},
+                                                   source="dhcp")
+                    return dev
+                except ValidationError:
+                    continue  # raced with an edit in the UI - try again
+            finally:
+                with self._reserve_lock:
+                    self._reserved.discard(ip)
         return None
 
     # -- main entry ------------------------------------------------------------
@@ -363,6 +387,7 @@ class DhcpService:
             events.add("dhcp", "interface %s has address %s, but the configured server IP is %s"
                        % (ifname, actual, server_ip), "warn")
         last_save = time.time()
+        self._setup_dispatch(logic, sock)
         try:
             while not self._stop.is_set():
                 if time.time() - last_save > 5:
@@ -380,24 +405,60 @@ class DhcpService:
                 self.stats["received"] += 1
                 try:
                     req = P.DhcpPacket.parse(data)
-                    replies = logic.handle(req)
                 except Exception as e:  # malformed packet must never kill the server
                     self.stats["errors"] += 1
-                    events.add("dhcp", "error handling packet from %s: %s" % (addr[0], e), "error")
+                    events.add("dhcp", "bad packet from %s: %s" % (addr[0], e), "error")
                     continue
-                for reply, dest in replies:
-                    try:
-                        sock.sendto(reply.build(), (dest, CLIENT_PORT))
-                        self.stats["sent"] += 1
-                    except OSError as e:
-                        self.stats["errors"] += 1
-                        events.add("dhcp", "send to %s failed: %s" % (dest, e), "error")
+                self._dispatch(req)
         finally:
+            self._pool.shutdown(wait=True)
             sock.close()
             self._save_leases()
             if self.state == "running":
                 self.state, self.detail = "stopped", ""
             events.add("dhcp", "DHCP server stopped")
+
+    # -- dispatching -----------------------------------------------------------
+    def _setup_dispatch(self, logic, sock):
+        """New devices need an ARP probe (~0.4 s each). Those are handled by background workers,
+        so requests from known devices are always answered immediately."""
+        self._logic, self._sock = logic, sock
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="dhcp-new")
+        self._allocating = set()
+        self._alloc_lock = threading.Lock()
+
+    def _dispatch(self, req):
+        try:
+            if self._logic.needs_allocation(req):
+                with self._alloc_lock:
+                    if req.mac in self._allocating:
+                        return  # retransmission while we are still probing: drop it
+                    self._allocating.add(req.mac)
+                self._pool.submit(self._allocate_and_reply, req)
+                return
+            self._send(self._logic.handle(req))
+        except Exception as e:  # a bad packet must never kill the server
+            self.stats["errors"] += 1
+            events.add("dhcp", "error handling packet from %s: %s" % (req.mac, e), "error")
+
+    def _allocate_and_reply(self, req):
+        try:
+            self._send(self._logic.handle(req))
+        except Exception as e:
+            self.stats["errors"] += 1
+            events.add("dhcp", "error handling packet from %s: %s" % (req.mac, e), "error")
+        finally:
+            with self._alloc_lock:
+                self._allocating.discard(req.mac)
+
+    def _send(self, replies):
+        for reply, dest in replies:
+            try:
+                self._sock.sendto(reply.build(), (dest, CLIENT_PORT))
+                self.stats["sent"] += 1
+            except OSError as e:
+                self.stats["errors"] += 1
+                events.add("dhcp", "send to %s failed: %s" % (dest, e), "error")
 
     def _save_leases(self):
         try:

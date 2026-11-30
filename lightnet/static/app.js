@@ -1000,7 +1000,7 @@ function openDevice(dev, prefill) {
 
 /* ---- DNS */
 const DNS_RESULT_CLS = { local: "ok", forwarded: "", cached: "", nxdomain: "", blocked: "bad", servfail: "bad",
-  offline: "warn", "no upstream": "warn", refused: "bad", "not forwarded": "" };
+  offline: "warn", "no upstream": "warn", "upstream down": "warn", refused: "bad", "not forwarded": "" };
 
 function namesModal(key, title) {
   openModal(`<div class="modal-head"><h2>Looked-up names: ${esc(title)}</h2><span class="spacer"></span>
@@ -1115,7 +1115,7 @@ PAGES.dns = {
     const f = this.filter, q = f.q.toLowerCase();
     const rows = this.queries.filter((r) => {
       if (f.hideLocal && (r.result === "local" || r.result === "nxdomain")) return false;
-      if (f.onlyBlocked && !["blocked", "servfail", "offline", "no upstream", "refused"].includes(r.result)) return false;
+      if (f.onlyBlocked && !["blocked", "servfail", "offline", "no upstream", "upstream down", "refused"].includes(r.result)) return false;
       return !q || [r.name, r.client, r.label].some((x) => (x || "").toLowerCase().includes(q));
     }).slice(0, 300);
     setHTML(el, rows.length ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Client</th><th>Name</th><th>Type</th><th>Result</th></tr></thead><tbody>

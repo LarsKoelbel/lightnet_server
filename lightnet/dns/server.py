@@ -25,6 +25,8 @@ from .querylog import QueryLog
 
 SO_BINDTODEVICE = 25
 UPSTREAM_TIMEOUT = 2.0
+DOWN_HOLD = 10          # seconds to fail fast after the upstream stopped answering
+MAX_PENDING = 64        # queued upstream lookups; beyond that answer SERVFAIL immediately
 PRIVATE_NETS = [ipaddress.IPv4Network(n) for n in
                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8")]
 
@@ -109,6 +111,11 @@ class DnsCache:
             self.hits += 1
         return M.age_response(resp, qid, int(now - stored))
 
+    def fresh(self, key) -> bool:
+        with self._lock:
+            e = self._d.get(key)
+            return bool(e) and time.time() - e[1] < e[2]
+
     def put(self, key, resp):
         try:
             rcode, tc, ttl = M.response_info(resp)
@@ -133,6 +140,7 @@ class DnsCache:
 class Forwarder:
     def __init__(self, upstreams_fn, online_fn=None, cache: DnsCache | None = None, port: int = 53):
         self.port = port
+        self.down_until = 0.0  # upstream not answering: fail fast until then
         self.upstreams_fn = upstreams_fn
         self.online_fn = online_fn or (lambda: True)
         self.cache = cache or DnsCache()
@@ -145,6 +153,8 @@ class Forwarder:
             return hit, "cached"
         if self.online_fn() is False:
             return None, "offline"
+        if time.time() < self.down_until:
+            return None, "upstream down"
         servers = self.upstreams_fn()
         if not servers:
             return None, "no upstream"
@@ -158,7 +168,13 @@ class Forwarder:
                 if tc:
                     resp = self._tcp(server, q.raw, self.port) or resp
                 self.cache.put(key, resp)
+                self.down_until = 0.0
                 return M.with_id(resp, q.id), "forwarded"
+        # nobody answered: don't make every following query wait for the same timeouts
+        if not self.down_until:
+            events.add("dns", "upstream DNS (%s) not answering - failing fast for %d s"
+                       % (", ".join(servers[:3]), DOWN_HOLD), "warn")
+        self.down_until = time.time() + DOWN_HOLD
         return None, "servfail"
 
     @staticmethod
@@ -265,8 +281,23 @@ class DnsLogic:
             return M.truncated(q)
         return resp
 
-    def _answer(self, q, client_ip):
-        """Returns (response, result word, external?)."""
+    def needs_upstream(self, data: bytes, client_ip: str) -> bool:
+        """True only if answering this query means asking the internet (can be slow).
+        Everything else - local names, cache hits, refusals - is answered inline."""
+        try:
+            q = M.parse_query(data)
+        except (ValueError, struct.error, UnicodeError):
+            return False
+        if q.opcode != 0 or q.qdcount != 1 or self.forwarder is None:
+            return False
+        if self._local(q) is not None:
+            return False
+        if not self.store.section("dns")["forward_for_blocked"] and not self.access_fn(client_ip):
+            return False
+        return not self.forwarder.cache.fresh((q.qname.lower(), q.qtype, q.qclass))
+
+    def _local(self, q):
+        """Answer that needs no internet, or None. Returns (response, result word, external?)."""
         t = self.table()
         name = q.qname.lower().strip(".")
         hit = t.lookup(name)
@@ -286,7 +317,13 @@ class DnsLogic:
                 return M.build_response(q, M.NXDOMAIN), "nxdomain", False
         if not name:
             return M.build_response(q, M.REFUSED, authoritative=False), "refused", False
-        # public name
+        return None
+
+    def _answer(self, q, client_ip):
+        """Returns (response, result word, external?)."""
+        local = self._local(q)
+        if local is not None:
+            return local
         if self.forwarder is None:
             return M.build_response(q, M.SERVFAIL, authoritative=False), "not forwarded", True
         cfg_dns = self.store.section("dns")
@@ -312,6 +349,9 @@ class DnsService:
         self._threads = []
         self._socks = []
         self._pool = None
+        self._tcp_pool = None
+        self._pending = 0
+        self._pending_lock = threading.Lock()
 
     def start(self):
         if self._threads:
@@ -333,6 +373,7 @@ class DnsService:
             events.add("dns", self.detail, "error")
             return
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=32, thread_name_prefix="dns")
+        self._tcp_pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="dns-tcp")
         self._threads = [threading.Thread(target=self._udp_loop, args=(udp,), name="dns-udp", daemon=True),
                          threading.Thread(target=self._tcp_loop, args=(tcp,), name="dns-tcp", daemon=True)]
         for t in self._threads:
@@ -357,9 +398,10 @@ class DnsService:
         for s in self._socks:
             s.close()
         self._threads, self._socks = [], []
-        if self._pool:
-            self._pool.shutdown(wait=False)
-            self._pool = None
+        for pool in (self._pool, self._tcp_pool):
+            if pool:
+                pool.shutdown(wait=False)
+        self._pool = self._tcp_pool = None
         if self.state == "running":
             events.add("dns", "DNS server stopped")
             self.state, self.detail = "stopped", ""
@@ -379,7 +421,28 @@ class DnsService:
                     break
                 time.sleep(0.5)
                 continue
-            self._pool.submit(self._handle_udp, sock, data, addr)
+            if not self.logic.needs_upstream(data, addr[0]):
+                self._handle_udp(sock, data, addr)  # local / cached: answer right here, no waiting
+                continue
+            with self._pending_lock:
+                busy = self._pending >= MAX_PENDING
+                if not busy:
+                    self._pending += 1
+            if busy:  # internet lookups are piling up: don't queue more, fail fast
+                try:
+                    q = M.parse_query(data)
+                    sock.sendto(M.build_response(q, M.SERVFAIL, authoritative=False), addr)
+                except (ValueError, struct.error, OSError, UnicodeError):
+                    pass
+                continue
+            self._pool.submit(self._handle_upstream_udp, sock, data, addr)
+
+    def _handle_upstream_udp(self, sock, data, addr):
+        try:
+            self._handle_udp(sock, data, addr)
+        finally:
+            with self._pending_lock:
+                self._pending -= 1
 
     def _handle_udp(self, sock, data, addr):
         try:
@@ -400,7 +463,7 @@ class DnsService:
                     break
                 time.sleep(0.5)
                 continue
-            self._pool.submit(self._handle_tcp, conn, addr)
+            self._tcp_pool.submit(self._handle_tcp, conn, addr)
 
     def _handle_tcp(self, conn, addr):
         conn.settimeout(10)
@@ -424,7 +487,7 @@ class DnsService:
         return {"state": self.state, "detail": self.detail,
                 "stats": {"queries": st["queries"], "local": st["local"], "forwarded": st["forwarded"],
                           "cached": st["cached"], "blocked": st["blocked"],
-                          "failed": st["servfail"] + st["offline"] + st["no upstream"],
+                          "failed": st["servfail"] + st["offline"] + st["no upstream"] + st["upstream down"],
                           "cache_entries": len(cache) if cache else 0}}
 
 
