@@ -164,3 +164,5 @@ td.empty { text-align: center; color: var(--muted); padding: 28px; }
 .bars i { width: 4px; background: var(--line); border-radius: 1px; }
 .bars i.on { background: var(--ok); }
 .banner.row { display: flex; }
+
+a.btn { text-decoration: none; display: inline-block; }

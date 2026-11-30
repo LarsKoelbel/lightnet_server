@@ -14,6 +14,7 @@ const S = {
   filter: { q: "", tags: new Set(), lease: false },
   sort: { key: "ip", dir: 1 },
   logFilter: { source: "", q: "", debug: false },
+  ping: {},  // device id -> {state: "busy"|status, text, title, ip, time}
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -455,6 +456,7 @@ PAGES.devices = {
           <th>Tags</th>
           <th title="Internet access through the gateway">Internet</th>
           <th class="sortable" data-sort="seen">Last seen</th>
+          <th style="width:1%"></th>
         </tr></thead>
         <tbody id="dev-body"></tbody></table></div>`;
     $("#add-dev").onclick = () => openDevice(null);
@@ -473,6 +475,8 @@ PAGES.devices = {
       const tr = e.target.closest("tr[data-id]");
       if (!tr) return;
       const id = tr.dataset.id;
+      if (e.target.closest("a[data-open]")) return;  // plain link, opens a new tab
+      if (e.target.closest("[data-ping]")) { pingDevice(id); return; }
       if (e.target.matches("input.sel")) {
         e.target.checked ? S.sel.add(id) : S.sel.delete(id);
         this.renderTable();
@@ -546,8 +550,10 @@ PAGES.devices = {
         <td>${d.tags.map((t) => `<span class="tag ${S.filter.tags.has(t) ? "on" : ""}" data-tag="${esc(t)}">${esc(t)}</span>`).join("")}</td>
         <td><button class="btn small ghost" data-inet title="click to toggle">${d.allow_internet ? '<span style="color:var(--ok)">allowed</span>' : '<span style="color:var(--bad)">blocked</span>'}</button></td>
         <td class="small muted" title="${esc(l ? fmtTime(l.last_seen) : "")}">${live && l ? ago(l.last_seen) : "—"}</td>
+        <td style="white-space:nowrap">${pingCell(d, live)}
+          <a class="btn small ghost" data-open href="http://${esc(d.ip)}/" target="_blank" rel="noopener" title="open http://${esc(d.ip)}/ in a new tab">Open ↗</a></td>
       </tr>`;
-    }).join("") : `<tr><td colspan="9" class="empty">${S.devices.length ? "No device matches the filter." :
+    }).join("") : `<tr><td colspan="10" class="empty">${S.devices.length ? "No device matches the filter." :
       "No devices yet. Devices appear here automatically when they request an address, or add one manually."}</td></tr>`;
     this.renderBulk();
   },
@@ -589,6 +595,44 @@ PAGES.devices = {
   },
 };
 
+/* ping: the result is kept per device so the 3 s table refresh doesn't wipe it */
+const PING_CLS = { ok: "ok", present: "warn", conflict: "bad", down: "bad" };
+const PING_TEXT = { present: "no ping, but present", conflict: "conflict!", down: "no reply" };
+
+function pingCell(d, live) {
+  if (!live) return `<button class="btn small ghost" disabled title="ping is only available on the Pi (not in config-only mode)">Ping</button>`;
+  const r = S.ping[d.id];
+  if (r && r.ip === d.ip && Date.now() - r.time < 60000) {
+    if (r.state === "busy") return `<button class="btn small ghost" disabled>Ping…</button>`;
+    return `<button class="btn small ghost" data-ping title="${esc(r.title)} (click to ping again)"><span class="badge ${PING_CLS[r.state] || ""}">${esc(r.text)}</span></button>`;
+  }
+  return `<button class="btn small ghost" data-ping title="ping ${esc(d.ip)} from the server">Ping</button>`;
+}
+
+async function pingDevice(id) {
+  const d = S.devices.find((x) => x.id === id);
+  if (!d || (S.ping[id] && S.ping[id].state === "busy")) return;
+  const redraw = () => {
+    PAGES.devices.renderTable();
+    const m = $("#m-ping");
+    if (m) m.innerHTML = pingCell(d, true);
+  };
+  S.ping[id] = { state: "busy", ip: d.ip, time: Date.now() };
+  redraw();
+  try {
+    const r = await api("POST", `/api/devices/${id}/ping`);
+    const text = r.status === "ok"
+      ? (r.rtt_ms != null ? `${r.rtt_ms < 1 ? "<1" : Math.round(r.rtt_ms)} ms` : "reachable")
+      : PING_TEXT[r.status];
+    S.ping[id] = { state: r.status, text, title: r.message, ip: d.ip, time: Date.now() };
+    if (r.status === "conflict") toast(`${devName(d)}: ${r.message}`, "error");
+  } catch (err) {
+    S.ping[id] = { state: "down", text: "error", title: err.message, ip: d.ip, time: Date.now() };
+    toast(err.message, "error");
+  }
+  redraw();
+}
+
 function openDevice(dev) {
   const isNew = !dev;
   const st = S.settings;
@@ -602,6 +646,8 @@ function openDevice(dev) {
   const live = S.status.mode === "live";
   const m = openModal(`
     <div class="modal-head"><h2>${isNew ? "Add device" : esc(devName(d))}</h2><span class="spacer"></span>
+      ${isNew ? "" : `<span id="m-ping">${pingCell(d, live)}</span>
+        <a class="btn small ghost" href="http://${esc(d.ip)}/" target="_blank" rel="noopener">Open ↗</a>`}
       <button class="btn ghost small" data-close>✕</button></div>
     ${isNew ? "" : `<div class="info"><div class="kv small">
       <span>Reported name</span><span>${esc(d.own_name || "—")}</span>
@@ -636,6 +682,7 @@ function openDevice(dev) {
       ${isNew ? "" : '<button class="btn danger" id="d-del">Delete</button>'}
     </div>`);
   $$("[data-close]", m).forEach((b) => b.onclick = closeModal);
+  if (!isNew) $("#m-ping", m).onclick = (e) => { if (e.target.closest("[data-ping]")) pingDevice(d.id); };
   $("#d-next", m).onclick = async () => {
     const r = await api("GET", "/api/dhcp/next-ip");
     if (r.ip) $("#d-ip").value = r.ip; else toast("No free address in the pool", "warn");

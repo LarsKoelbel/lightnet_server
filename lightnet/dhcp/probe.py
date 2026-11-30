@@ -14,16 +14,22 @@ ETH_P_ARP = 0x0806
 
 def arp_in_use(ifname: str, target_ip: str, src_ip: str, src_mac: str,
                timeout: float = 0.4) -> bool:
-    """Send ARP requests for target_ip and return True if any host answers.
+    """True if any host answers ARP for target_ip (False if probing is not possible)."""
+    return arp_query(ifname, target_ip, src_ip, src_mac, timeout) is not None
 
-    Returns False if probing is not possible (not Linux / no permission).
+
+def arp_query(ifname: str, target_ip: str, src_ip: str, src_mac: str,
+              timeout: float = 0.4):
+    """Send ARP requests for target_ip; return the MAC of the host that answers, or None.
+
+    Returns None if probing is not possible (not Linux / no permission).
     """
     if not sys.platform.startswith("linux"):
-        return False
+        return None
     try:
         s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ARP))
     except (OSError, AttributeError):
-        return False
+        return None
     try:
         s.bind((ifname, ETH_P_ARP))
         mac_b = netutil.mac_to_bytes(src_mac)
@@ -36,7 +42,7 @@ def arp_in_use(ifname: str, target_ip: str, src_ip: str, src_mac: str,
         while True:
             now = time.time()
             if now >= deadline:
-                return False
+                return None
             if now >= next_send:
                 s.send(frame)
                 next_send = now + timeout / 2
@@ -48,8 +54,8 @@ def arp_in_use(ifname: str, target_ip: str, src_ip: str, src_mac: str,
                 continue
             op = struct.unpack("!H", data[20:22])[0]
             if op == 2 and data[28:32] == tgt:  # ARP reply from target ip
-                return True
+                return netutil.bytes_to_mac(data[22:28])  # sender hardware address
     except OSError:
-        return False
+        return None
     finally:
         s.close()

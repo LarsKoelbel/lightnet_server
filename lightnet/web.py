@@ -16,6 +16,7 @@ from .config import SECTIONS, ValidationError
 from .dhcp.server import DhcpLogic, free_addresses
 from .events import events
 from .nm import NmError
+from .reach import check_device
 from .runtime import Runtime
 from .updater import UpdateError
 from .wifi import WifiError
@@ -328,6 +329,15 @@ def create_app(rt: Runtime) -> Flask:
     def update_device(dev_id):
         dev, warnings = rt.store.update_device(dev_id, body())
         return jsonify(device=dev, warnings=warnings)
+
+    @app.post("/api/devices/<dev_id>/ping")
+    def ping_device(dev_id):
+        if not rt.live:
+            return err("ping is only available on the server itself (not in config-only mode)")
+        dev = rt.store.device(dev_id)
+        if dev is None:
+            raise KeyError(dev_id)
+        return jsonify(check_device(rt.store.get(), dev))
 
     @app.delete("/api/devices/<dev_id>")
     def delete_device(dev_id):
