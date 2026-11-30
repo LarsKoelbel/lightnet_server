@@ -11,7 +11,7 @@ import time
 
 from flask import Flask, Response, jsonify, request, send_from_directory, session
 
-from . import netutil
+from . import connection, netutil
 from .config import GROUP_COLORS, SECTIONS, ValidationError
 from .dhcp.server import DhcpLogic, free_addresses
 from .events import events
@@ -370,6 +370,7 @@ def create_app(rt: Runtime) -> Flask:
         v["in_pool"] = lo <= netutil.ip_to_int(dev["ip"]) <= hi
         v["lease"] = lease
         v["traffic"] = rt.gateway.device_summary(dev["id"])
+        v["conn"] = connection.effective(dev, lease)
         if lease and lease.get("ip") and lease.get("state") in ("bound", "offered") \
                 and lease["ip"] != dev["ip"]:
             v["pending_ip_change"] = True

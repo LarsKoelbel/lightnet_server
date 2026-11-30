@@ -102,7 +102,7 @@ SECTIONS = ("network", "web", "dhcp", "dns", "gateway", "wifi", "update")
 DEVICE_FIELDS = (
     "id", "mac", "ip", "own_name", "internal_name", "hostname", "gateway",
     "dns_servers", "lease_time", "allow_internet", "dhcp_enabled", "note",
-    "tags", "group", "created", "source",
+    "tags", "group", "connection", "created", "source",
 )
 
 
@@ -412,6 +412,10 @@ def validate_device(data: dict, cfg: dict, existing_id: str | None = None) -> tu
     if group and group not in {g["id"] for g in cfg.get("groups", [])}:
         raise ValidationError("unknown group %r" % group)
     dev["group"] = group
+    conn = field("connection", "") or ""
+    if conn not in ("", "ethernet", "wifi"):
+        raise ValidationError("connection must be '', 'ethernet' or 'wifi'")
+    dev["connection"] = conn  # "" = automatic
     return {k: dev[k] for k in DEVICE_FIELDS}, warnings
 
 

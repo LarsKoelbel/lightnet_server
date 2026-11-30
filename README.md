@@ -149,6 +149,16 @@ select devices and use "Move to group", or drag rows onto a group header. "Manag
 renames, recolours, reorders and deletes groups. Deleting a group keeps its devices; they become
 ungrouped. "show groups" switches to a flat list, where each device shows its group as a chip.
 
+### Ethernet or WiFi
+
+The access point bridges WiFi clients onto the cable, so the server can't see whether a device is
+wired or wireless. Each device has a "Connection" setting: Automatic, Ethernet or WiFi.
+Automatic marks a device as WiFi when there is a clear sign: a randomized ("private") MAC address
+as used by phones, tablets and laptops, an Android DHCP signature, or a phone/tablet name. Otherwise
+it counts as ethernet. Groups that contain WiFi devices are split into Ethernet and WiFi
+sub-sections. Detected devices show "WiFi ?"; set the connection manually (also as a bulk action)
+for anything automatic gets wrong.
+
 ## DHCP behaviour
 
 * An unknown device gets the next free pool address and is saved as a device, so the same MAC

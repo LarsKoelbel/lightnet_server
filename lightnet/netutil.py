@@ -19,6 +19,11 @@ def normalize_mac(mac: str) -> str:
     return ":".join(raw[i:i + 2] for i in range(0, 12, 2))
 
 
+def is_random_mac(mac: str) -> bool:
+    """Locally administered (randomized/private) MAC: phones, tablets and laptops use these on WiFi."""
+    return bool(int(normalize_mac(mac)[:2], 16) & 0x02)
+
+
 def mac_to_bytes(mac: str) -> bytes:
     return bytes.fromhex(normalize_mac(mac).replace(":", ""))
 

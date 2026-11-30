@@ -627,7 +627,8 @@ PAGES.devices = {
       <td style="${color ? `box-shadow: inset 3px 0 0 ${esc(color)}` : ""}"><input type="checkbox" class="sel" ${S.sel.has(d.id) ? "checked" : ""}></td>
       <td title="${esc(ltitle)}">${live ? `<span class="ldot ${esc(lstate)}"></span>` : ""}</td>
       <td><div class="name-main">${esc(devName(d))}${d.dhcp_enabled ? "" : ' <span class="badge">DHCP off</span>'}
-          ${g ? `<span class="gchip" style="border-color:${esc(g.color)};color:${esc(g.color)}">${esc(g.name)}</span>` : ""}</div>
+          ${g ? `<span class="gchip" style="border-color:${esc(g.color)};color:${esc(g.color)}">${esc(g.name)}</span>` : ""}
+          ${d.conn && d.conn.value === "wifi" ? `<span class="conn-chip" title="${esc(d.conn.source === "manual" ? "WiFi (set manually)" : "WiFi (detected: " + d.conn.reason + ")")}">WiFi${d.conn.source === "detected" ? " ?" : ""}</span>` : ""}</div>
           ${sub ? `<div class="name-sub">${esc(sub)}</div>` : ""}</td>
       <td class="mono">${esc(d.ip)}${d.in_pool ? "" : ' <span class="badge" title="fixed address outside the pool">fixed</span>'}
           ${d.pending_ip_change ? `<div class="name-sub" title="device still holds its old lease">still on ${esc(l.ip)}</div>` : ""}</td>
@@ -644,6 +645,7 @@ PAGES.devices = {
     const collapsed = S.collapsed.has(g.id);
     const leased = devs.filter((d) => d.lease && d.lease.state === "bound").length;
     const blocked = devs.filter((d) => !d.allow_internet).length;
+    const wifi = devs.filter((d) => d.conn && d.conn.value === "wifi").length;
     const allSel = devs.length > 0 && devs.every((d) => S.sel.has(d.id));
     return `<tr class="group-row" data-group="${esc(g.id)}">
       <td style="box-shadow: inset 3px 0 0 ${esc(g.color)}"><input type="checkbox" class="gsel" ${allSel ? "checked" : ""} ${devs.length ? "" : "disabled"} title="select all devices of this group"></td>
@@ -651,7 +653,7 @@ PAGES.devices = {
         <span class="chev">${collapsed ? "▸" : "▾"}</span>
         <span class="gdot" style="background:${esc(g.color)}"></span>
         <b>${esc(g.name)}</b>
-        <span class="muted small">${devs.length} device${devs.length === 1 ? "" : "s"}${live && devs.length ? ` · ${leased} with lease` : ""}${blocked ? ` · ${blocked} without internet` : ""}</span>
+        <span class="muted small">${devs.length} device${devs.length === 1 ? "" : "s"}${live && devs.length ? ` · ${leased} with lease` : ""}${wifi ? ` · ${wifi} WiFi` : ""}${blocked ? ` · ${blocked} without internet` : ""}</span>
         <span class="spacer"></span>
         ${g.id ? `<button class="btn small ghost" data-gadd title="add a device to this group">+ Add</button>
           <button class="btn small ghost" data-gedit>Edit</button>` : ""}
@@ -682,10 +684,23 @@ PAGES.devices = {
         if (!devs.length && this.filtering()) return "";  // hide empty sections while filtering
         let rows = "";
         if (!S.collapsed.has(g.id)) {
-          rows = devs.length ? devs.map((d) => this.deviceRow(d, live, g.color)).join("")
-            : `<tr class="group-empty"><td></td><td colspan="9" class="muted small">No devices. Drag devices onto the group header, or select some and use "Move to group".</td></tr>`;
+          const wifi = devs.filter((d) => d.conn && d.conn.value === "wifi");
+          if (!devs.length) {
+            rows = `<tr class="group-empty"><td></td><td colspan="9" class="muted small">No devices. Drag devices onto the group header, or select some and use "Move to group".</td></tr>`;
+          } else if (!wifi.length) {
+            rows = devs.map((d) => this.deviceRow(d, live, g.color)).join("");
+          } else {
+            // only groups that contain WiFi devices are split into ethernet / WiFi
+            const eth = devs.filter((d) => !(d.conn && d.conn.value === "wifi"));
+            const sub = (label, n, title) => `<tr class="sub-row"><td style="box-shadow: inset 3px 0 0 ${esc(g.color)}"></td>
+              <td colspan="9" title="${esc(title)}">${label} <span class="muted">${n}</span></td></tr>`;
+            rows = (eth.length ? sub("Ethernet", eth.length, "includes devices without WiFi indicators") + eth.map((d) => this.deviceRow(d, live, g.color)).join("") : "")
+              + sub("WiFi", wifi.length, "connected through the access point") + wifi.map((d) => this.deviceRow(d, live, g.color)).join("");
+          }
         }
-        return this.groupHeader(g, devs, live) + rows;
+        // a bit of space between the groups and the ungrouped devices
+        const gap = g.id === "" && S.groups.length ? '<tr class="group-gap"><td colspan="10"></td></tr>' : "";
+        return gap + this.groupHeader(g, devs, live) + rows;
       }).join("") || `<tr><td colspan="10" class="empty">No device matches the filter.</td></tr>`;
     } else {
       html = list.length ? list.map((d) => this.deviceRow(d, live, this.groupOf(d) && this.groupOf(d).color)).join("")
@@ -708,6 +723,10 @@ PAGES.devices = {
         <option value="__none">(no group)</option>
         <option value="__new">+ new group…</option>
       </select>
+      <select data-b="conn" style="width:auto;padding:4px 8px;font-size:12px">
+        <option value="">Connection…</option><option value="ethernet">Ethernet</option>
+        <option value="wifi">WiFi</option><option value="auto">Automatic</option>
+      </select>
       <button class="btn small" data-b="allow">Allow internet</button>
       <button class="btn small" data-b="block">Block internet</button>
       <button class="btn small" data-b="addtag">Add tag…</button>
@@ -727,9 +746,19 @@ PAGES.devices = {
       }
       this.moveToGroup([...S.sel], gid === "__none" ? "" : gid);
     };
+    $('select[data-b="conn"]', el).onchange = async (e) => {
+      const v = e.target.value;
+      if (!v) return;
+      try {
+        const res = await api("POST", "/api/devices/bulk", { ids: [...S.sel], action: "set", values: { connection: v === "auto" ? "" : v } });
+        res.errors.forEach((x) => toast(x, "error"));
+        toast(`${res.done} device(s) updated`, "ok");
+        await this.refresh();
+      } catch (err) { toast(err.message, "error"); }
+    };
     el.onclick = async (e) => {
       const b = e.target.dataset.b;
-      if (!b || b === "group") return;
+      if (!b || b === "group" || b === "conn") return;
       const ids = [...S.sel];
       let req;
       if (b === "clear") { S.sel.clear(); this.renderTable(); return; }
@@ -860,7 +889,7 @@ function openDevice(dev, prefill) {
   const isNew = !dev;
   const st = S.settings;
   const d = dev || { mac: "", ip: "", internal_name: "", hostname: "", gateway: null, dns_servers: null,
-    lease_time: null, allow_internet: st.gateway.default_allow_internet, dhcp_enabled: true, note: "", tags: [], group: "", ...(prefill || {}) };
+    lease_time: null, allow_internet: st.gateway.default_allow_internet, dhcp_enabled: true, note: "", tags: [], group: "", connection: "", ...(prefill || {}) };
   const defGw = st.dhcp.offer_gateway ? st.dhcp.gateway : "none";
   const defDns = st.dhcp.offer_dns && st.dhcp.dns_servers.length ? st.dhcp.dns_servers.join(", ") : "none";
   const gwVal = d.gateway === null ? "" : d.gateway === "" ? "none" : d.gateway;
@@ -888,6 +917,12 @@ function openDevice(dev, prefill) {
         <option value="">(no group)</option>
         ${S.groups.map((g) => `<option value="${esc(g.id)}" ${g.id === d.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}
         </select>${S.groups.length ? "" : '<div class="help">Create groups with "Manage groups" on the devices page.</div>'}</div>
+      <label>Connection</label><div><select id="d-conn">
+        <option value="">Automatic${d.conn && d.conn.source !== "manual" ? ` (${d.conn.value === "wifi" ? "detected: WiFi" : "ethernet"})` : ""}</option>
+        <option value="ethernet" ${d.connection === "ethernet" ? "selected" : ""}>Ethernet</option>
+        <option value="wifi" ${d.connection === "wifi" ? "selected" : ""}>WiFi (via the access point)</option></select>
+        <div class="help">${d.conn && d.conn.source !== "manual" ? esc("Automatic: " + d.conn.reason + ".") : ""}
+          The server cannot see this directly (the access point bridges WiFi onto the cable), so automatic only recognises clear WiFi indicators.</div></div>
       <label>Hostname</label><div><div class="input-suffix"><input id="d-host" class="mono" value="${esc(d.hostname)}" placeholder="e.g. foh"><span>.${esc(st.dns.domain)}</span></div>
         <div class="help">Resolved by the DNS server of this tool.</div></div>
       <label>MAC address</label><div><input id="d-mac" class="mono" value="${esc(d.mac)}" placeholder="aa:bb:cc:dd:ee:ff"></div>
@@ -943,6 +978,7 @@ function openDevice(dev, prefill) {
         dhcp_enabled: $("#d-dhcp").checked,
         tags: $("#d-tags").value.split(",").map((t) => t.trim()).filter(Boolean),
         group: $("#d-group").value,
+        connection: $("#d-conn").value,
         note: $("#d-note").value,
       };
       const res = isNew ? await api("POST", "/api/devices", payload) : await api("PUT", "/api/devices/" + d.id, payload);

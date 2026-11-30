@@ -182,3 +182,10 @@ tr[draggable="true"] { -webkit-user-drag: element; }
 .swatches { display: inline-flex; gap: 4px; }
 .swatch { width: 16px; height: 16px; border-radius: 50%; border: 2px solid transparent; padding: 0; cursor: pointer; }
 .swatch.on { border-color: var(--text); }
+tr.group-gap td { height: 18px; padding: 0; border-left: 0; border-right: 0; background: var(--bg); border-top: 1px solid var(--line); }
+
+/* ethernet / wifi */
+tr.sub-row td { padding: 4px 10px 4px 34px; font-size: 11px; text-transform: uppercase; letter-spacing: .05em;
+                color: var(--muted); background: #1d2027; }
+.conn-chip { display: inline-block; font-size: 11px; font-weight: 500; padding: 0 6px; border-radius: 8px;
+             margin-left: 6px; background: #12202e; color: var(--info); border: 1px solid #234766; }
