@@ -16,6 +16,7 @@ from .config import GROUP_COLORS, SECTIONS, ValidationError
 from .dhcp.server import DhcpLogic, free_addresses
 from .events import events
 from .nm import NmError
+from .power import PowerError
 from .reach import check_device
 from .runtime import Runtime
 from .updater import UpdateError
@@ -354,6 +355,20 @@ def create_app(rt: Runtime) -> Flask:
     @app.post("/api/update/install")
     def update_install():
         return jsonify(job=rt.updater.install())
+
+    # -- power -----------------------------------------------------------------
+    @app.get("/api/system/power")
+    def power_status():
+        return jsonify(rt.power.status())
+
+    @app.post("/api/system/power")
+    def power_request():
+        action = body().get("action")
+        try:
+            rt.power.request(action)
+        except PowerError as e:
+            return err(str(e), 409)
+        return jsonify(ok=True, action=action)
 
     # -- devices ---------------------------------------------------------------
     def device_view(dev, cfg, leases):

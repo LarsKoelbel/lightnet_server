@@ -140,6 +140,14 @@ The automatic check (every 6 h) only reports updates and never installs them. Fo
 repositories, enter a GitHub token with read access. It's sent as an HTTP header and never written
 into the git config. New system packages (apt) still have to be installed by hand.
 
+## Shutdown and reboot
+
+**Shut down…** at the bottom of the sidebar first saves leases, traffic statistics and the DNS name
+log. It then runs `systemctl poweroff` (or `reboot`); if that fails, it falls back to `shutdown -h now` /
+`-r now`. The dialog says when it's safe to unplug: when the Pi's green LED has stopped flashing.
+To switch the Pi on again, reconnect the power. In config-only mode the button does nothing, so the
+computer you configure from is never shut down.
+
 ## Device groups
 
 Devices can be organised in groups (e.g. FOH, lights, video). Each device is in at most one group;

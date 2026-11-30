@@ -22,6 +22,7 @@ from .events import events
 from .gateway import Gateway
 from .lan import LanManager
 from .nm import Nmcli
+from .power import Power
 from .updater import Updater
 from .wifi import UplinkMonitor, WifiManager
 
@@ -51,6 +52,7 @@ class Runtime:
         self._housekeeping_stop = threading.Event()
         default_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.updater = Updater(self.store, install_dir or default_dir, self.live)
+        self.power = Power(self.live, flush=self.flush)
         self.started_at = time.time()
 
     @property
@@ -95,6 +97,19 @@ class Runtime:
             self.gateway.stop()
             self.dhcp.stop()
             self.leases.save(force=True)
+
+    def flush(self):
+        """Write everything that is only kept in memory (before shutdown/reboot)."""
+        if not self.live:
+            return
+        for name, step in (("leases", lambda: self.leases.save(force=True)),
+                           ("DNS name log", self._save_qlog),
+                           ("traffic statistics", lambda: (self.gateway.poll(),
+                                                           self.gateway.stats.save(force=True)))):
+            try:
+                step()
+            except Exception as e:  # save as much as possible
+                events.add("system", "could not save %s: %s" % (name, e), "error")
 
     def _config_changed(self, sections):
         if not self.live:
