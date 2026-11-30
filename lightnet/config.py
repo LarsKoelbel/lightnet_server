@@ -71,8 +71,11 @@ DEFAULT_CONFIG = {
     "gateway": {
         "enabled": True,
         "default_allow_internet": True,  # value for newly registered devices
+        "allow_unlisted": False,        # sources that are not in the device list (static IPs)
+        "rate_limit_kbit": 0,           # per device, both directions; 0 = unlimited
         "metering": True,
         "log_blocked": True,
+        "history_days": 30,
     },
     "wifi": {
         "country": "DE",
@@ -257,8 +260,10 @@ def validate_section(name: str, data: dict) -> dict:
         d["ttl"] = _int(d["ttl"], p + "ttl", 0, 86400)
 
     elif name == "gateway":
-        for k in ("enabled", "default_allow_internet", "metering", "log_blocked"):
+        for k in ("enabled", "default_allow_internet", "allow_unlisted", "metering", "log_blocked"):
             d[k] = _bool(d[k], p + k)
+        d["rate_limit_kbit"] = _int(d["rate_limit_kbit"], p + "rate_limit_kbit", 0, 1000000)
+        d["history_days"] = _int(d["history_days"], p + "history_days", 1, 366)
 
     elif name == "wifi":
         c = _str(d["country"], p + "country", 2).upper()

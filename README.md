@@ -10,7 +10,7 @@ over the venue wifi, and a web UI on `http://10.0.0.2`.
 | Config-only mode | done |
 | DHCP server | done |
 | DNS server | UI preview only (settings are saved) |
-| Gateway / metering | UI preview only (settings and per-device "internet" flag are saved) |
+| Internet gateway with per-device access control and metering (nftables) | done |
 | Ethernet (eth0 address via NetworkManager, with rollback) | done |
 | WiFi (scan, connect, saved networks via NetworkManager) | done |
 | Software update from git (check, install, restart) | done |
@@ -48,7 +48,7 @@ config/secret_key    session signing key
 Requires a current Raspberry Pi OS (Lite is enough), which uses NetworkManager.
 
 ```sh
-sudo apt update && sudo apt install -y git python3-flask
+sudo apt update && sudo apt install -y git python3-flask nftables
 sudo git clone https://github.com/<you>/<repo>.git /opt/lightnet
 sudo cp /opt/lightnet/deploy/lightnet.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -80,6 +80,27 @@ Check these on the Pi:
   NetworkManager and lightnet never stores or logs them. Captive-portal and enterprise (username)
   networks can't be used. The country setting is applied with `raspi-config` (or `iw`).
 * lightnet checks internet reachability every 20 s and shows it on the dashboard and the WiFi page.
+
+## Internet gateway
+
+When the gateway is enabled, devices on the lighting network reach the internet through the Pi
+(NAT out of the WiFi interface). lightnet owns the nftables table `ip lightnet` and replaces it in
+one step whenever devices or settings change. Nothing else in the firewall is touched.
+
+* Per device: "internet allowed" lets its traffic out and counts upload and download. "Blocked"
+  drops its traffic and counts the attempts.
+* Hosts that are not in the device list (e.g. gear with a static IP) are blocked unless
+  "allow unlisted hosts" is on. Either way they're counted per IP, and the Gateway page offers
+  "Add as device" (with the MAC from the ARP table).
+* The venue network can never open connections into the lighting network. Only replies to
+  connections started from the lighting side come back.
+* Optional bandwidth limit per device (kbit/s) keeps the connection thin.
+* Statistics (totals, per-day history, current rate) are saved in `config/traffic.json`.
+* When lightnet stops, the rules stay active. They're replaced on the next start, so an update
+  restart doesn't interrupt the internet connection.
+
+Devices also need working DNS. Until the DNS server is implemented, set "Default DNS servers"
+to a public resolver (e.g. `1.1.1.1`) in the DHCP settings if devices should resolve names.
 
 ## Software update
 

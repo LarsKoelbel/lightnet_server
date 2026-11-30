@@ -15,6 +15,7 @@ from .config import ConfigStore
 from .dhcp.leases import LeaseStore
 from .dhcp.server import DhcpService, pool_stats
 from .events import events
+from .gateway import Gateway
 from .lan import LanManager
 from .nm import Nmcli
 from .updater import Updater
@@ -35,6 +36,8 @@ class Runtime:
         self.lan = LanManager(self.store, self.nm, self.live)
         self.wifi = WifiManager(self.store, self.nm, self.live)
         self.uplink = UplinkMonitor()
+        self.gateway = Gateway(self.store, self.live, self.uplink,
+                               os.path.join(self.config_dir, "traffic.json"))
         default_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.updater = Updater(self.store, install_dir or default_dir, self.live)
         self.started_at = time.time()
@@ -59,6 +62,7 @@ class Runtime:
         self.uplink.start()
         self.updater.start_auto_check()
         self.leases.load()
+        self.gateway.start()
         if self.store.section("dhcp")["enabled"]:
             self.dhcp.start()
         else:
@@ -68,6 +72,7 @@ class Runtime:
         self.updater.stop()
         if self.live:
             self.uplink.stop()
+            self.gateway.stop()
             self.dhcp.stop()
             self.leases.save(force=True)
 
@@ -76,6 +81,7 @@ class Runtime:
             return
         if "network" in sections:
             self.lan.ensure_later()
+        self.gateway.on_config_change(sections)
         if "wifi" in sections:
             self.wifi.apply_country(self.store.section("wifi")["country"])
         if sections & {"network", "dhcp"}:
@@ -115,7 +121,7 @@ class Runtime:
                 wifi = {"state": "disabled", "enabled": False, "detail": "radio off"}
             else:
                 wifi = {"state": "stopped", "enabled": True, "detail": dev.get("state", "not connected")}
-        return {"dhcp": dhcp, "dns": planned("dns"), "gateway": planned("gateway"), "wifi": wifi}
+        return {"dhcp": dhcp, "dns": planned("dns"), "gateway": self.gateway.status(), "wifi": wifi}
 
     def interfaces(self):
         net = self.store.section("network")

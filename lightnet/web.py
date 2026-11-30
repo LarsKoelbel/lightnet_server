@@ -276,6 +276,19 @@ def create_app(rt: Runtime) -> Flask:
             rt.uplink.check_now()
         return jsonify(rt.uplink.status() if rt.live else None)
 
+    # -- gateway ---------------------------------------------------------------
+    @app.get("/api/gateway")
+    def gateway_report():
+        return jsonify(status=rt.gateway.status(), report=rt.gateway.report(),
+                       uplink=rt.uplink.status() if rt.live else None,
+                       wan=rt.interfaces()["wan"])
+
+    @app.post("/api/gateway/reset-stats")
+    def gateway_reset():
+        rt.gateway.stats.reset()
+        events.add("gateway", "traffic statistics reset")
+        return jsonify(ok=True)
+
     # -- software update -------------------------------------------------------
     @app.get("/api/update")
     def update_status():
@@ -303,6 +316,7 @@ def create_app(rt: Runtime) -> Flask:
         hi = netutil.ip_to_int(cfg["dhcp"]["pool_end"])
         v["in_pool"] = lo <= netutil.ip_to_int(dev["ip"]) <= hi
         v["lease"] = lease
+        v["traffic"] = rt.gateway.device_summary(dev["id"])
         if lease and lease.get("ip") and lease.get("state") in ("bound", "offered") \
                 and lease["ip"] != dev["ip"]:
             v["pending_ip_change"] = True

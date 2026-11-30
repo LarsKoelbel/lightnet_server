@@ -246,9 +246,12 @@ const FIELDS = {
   ],
   gateway: [
     { k: "enabled", label: "Internet gateway", type: "bool", text: "enabled (share the internet connection)" },
-    { k: "default_allow_internet", label: "New devices", type: "bool", text: "allow internet access by default" },
-    { k: "metering", label: "Metering", type: "bool", text: "count traffic per device" },
-    { k: "log_blocked", label: "Blocked attempts", type: "bool", text: "log devices that try to reach the internet without permission" },
+    { k: "default_allow_internet", label: "New devices", type: "bool", text: "allow internet access by default", help: "Applies to devices registered from now on. Change existing devices in the table above." },
+    { k: "allow_unlisted", label: "Unlisted hosts", type: "bool", text: "allow hosts that are not in the device list", help: "E.g. gear with a static IP that never asked for DHCP. They are counted either way." },
+    { k: "rate_limit_kbit", label: "Bandwidth limit", type: "int", help: "kbit/s per device and direction, 0 = unlimited. Keeps the connection 'thin' (e.g. 2000 = 2 Mbit/s)." },
+    { k: "metering", label: "Metering", type: "bool", text: "record traffic per device" },
+    { k: "log_blocked", label: "Blocked attempts", type: "bool", text: "record devices that try to reach the internet without permission" },
+    { k: "history_days", label: "Keep history", type: "int", help: "Days of per-day statistics to keep." },
   ],
   wifi: [
     { k: "country", label: "Country code", type: "text", help: "WiFi regulatory domain, 2 letters (e.g. DE). Determines the allowed channels." },
@@ -633,11 +636,11 @@ async function pingDevice(id) {
   redraw();
 }
 
-function openDevice(dev) {
+function openDevice(dev, prefill) {
   const isNew = !dev;
   const st = S.settings;
   const d = dev || { mac: "", ip: "", internal_name: "", hostname: "", gateway: null, dns_servers: null,
-    lease_time: null, allow_internet: st.gateway.default_allow_internet, dhcp_enabled: true, note: "", tags: [] };
+    lease_time: null, allow_internet: st.gateway.default_allow_internet, dhcp_enabled: true, note: "", tags: [], ...(prefill || {}) };
   const defGw = st.dhcp.offer_gateway ? st.dhcp.gateway : "none";
   const defDns = st.dhcp.offer_dns && st.dhcp.dns_servers.length ? st.dhcp.dns_servers.join(", ") : "none";
   const gwVal = d.gateway === null ? "" : d.gateway === "" ? "none" : d.gateway;
@@ -654,6 +657,7 @@ function openDevice(dev) {
       <span>Vendor class</span><span>${esc((l && l.vendor_class) || "—")}</span>
       <span>Lease</span><span>${!live ? "not available in config-only mode" : l ? `${esc(l.state)} · ${esc(l.ip || "")}${l.expires ? " · expires " + fmtTime(l.expires) : ""}` : "no lease yet"}</span>
       <span>Last seen</span><span>${live && l ? fmtTime(l.last_seen) : "—"}</span>
+      <span>Internet usage</span><span>${live && d.traffic ? `today ↑ ${fmtBytes(d.traffic.today_up)} ↓ ${fmtBytes(d.traffic.today_down)} · total ↑ ${fmtBytes(d.traffic.up)} ↓ ${fmtBytes(d.traffic.down)}${d.traffic.blocked ? ` · <span class="lvl-warn">${d.traffic.blocked} blocked packets</span>` : ""}` : "—"}</span>
       <span>Added</span><span>${esc(d.created || "")} (${d.source === "dhcp" ? "automatically" : "manually"})</span>
     </div></div>`}
     <form id="dev-form" class="form">
@@ -741,34 +745,132 @@ PAGES.dns = {
   },
 };
 
-/* ---- Gateway (preview) */
+/* ---- Gateway */
+function fmtBytes(n) {
+  if (n == null) return "—";
+  const u = ["B", "kB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return (i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)) + " " + u[i];
+}
+const fmtRate = (bps) => (bps ? fmtBytes(bps) + "/s" : "—");
+
 PAGES.gateway = {
+  data: null,
+  filter: { q: "", active: false },
   async enter() {
-    await Promise.all([loadSettings(), PAGES.devices.load()]);
-    const st = S.settings;
-    const list = [...S.devices].sort((a, b) => ipNum(a.ip) - ipNum(b.ip));
-    $("#page").innerHTML = `<h1>Gateway</h1>${notImplemented("Internet sharing and traffic metering")}
+    const st = await loadSettings();
+    $("#page").innerHTML = `<h1>Gateway <span class="muted small">internet access for the lighting network</span></h1>
       <div class="grid">
-        <div class="card"><h2>Status</h2><div class="kv">
-          <span>Internet uplink</span><span class="muted">unknown (not implemented yet)</span>
-          <span>Forwarding</span><span class="muted">not managed yet</span>
-        </div></div>
-        <div class="card"><h2>Settings</h2>${sectionForm("gateway", st.gateway)}</div>
-        <div class="card wide"><h2>Internet access per device</h2>
-          <div class="table-wrap"><table><thead><tr><th>Device</th><th>IP</th><th>Access</th><th>Traffic</th><th>Blocked attempts</th></tr></thead><tbody>
-          ${list.length ? list.map((d) => `<tr><td>${esc(devName(d))}</td><td class="mono">${esc(d.ip)}</td>
-            <td><label class="row"><input type="checkbox" data-inet="${esc(d.id)}" ${d.allow_internet ? "checked" : ""}> allowed</label></td>
-            <td class="muted">—</td><td class="muted">—</td></tr>`).join("")
-            : '<tr><td colspan="5" class="empty">No devices yet.</td></tr>'}
-          </tbody></table></div>
-          <div class="muted small" style="margin-top:8px">Traffic and blocked-attempt columns will be filled once metering is implemented.</div>
+        <div class="card"><h2>Status</h2><div id="gw-status"></div></div>
+        <div class="card"><h2>Today</h2><div id="gw-today"></div></div>
+        <div class="card wide">
+          <div class="row"><h2>Usage per device</h2><span class="spacer"></span>
+            <button class="btn small danger" id="gw-reset">Reset statistics</button></div>
+          <div class="toolbar">
+            <input class="search" id="gw-q" placeholder="Filter…" value="${esc(this.filter.q)}">
+            <label class="row small"><input type="checkbox" id="gw-active" ${this.filter.active ? "checked" : ""}> only devices with traffic or blocked attempts</label>
+            <span class="spacer"></span><span class="muted small" id="gw-since"></span>
+          </div>
+          <div id="gw-usage"></div>
         </div>
+        <div class="card wide"><h2>Last 14 days</h2><div id="gw-daily"></div></div>
+        <div class="card wide"><h2>Settings</h2>${sectionForm("gateway", st.gateway)}</div>
       </div>`;
-    bindSectionForms($("#page"));
-    $$("[data-inet]").forEach((cb) => cb.onchange = async () => {
-      try { await api("PUT", "/api/devices/" + cb.dataset.inet, { allow_internet: cb.checked }); toast("Saved", "ok"); }
-      catch (err) { toast(err.message, "error"); cb.checked = !cb.checked; }
-    });
+    bindSectionForms($("#page"), () => this.refresh());
+    $("#gw-q").oninput = (e) => { this.filter.q = e.target.value; this.render(); };
+    $("#gw-active").onchange = (e) => { this.filter.active = e.target.checked; this.render(); };
+    $("#gw-reset").onclick = async () => {
+      if (!confirm("Delete all traffic statistics (totals and history)?")) return;
+      await api("POST", "/api/gateway/reset-stats");
+      toast("Statistics reset", "ok");
+      this.refresh();
+    };
+    $("#gw-usage").onclick = async (e) => {
+      const inet = e.target.closest("[data-inet]");
+      if (inet) {
+        try {
+          await api("PUT", "/api/devices/" + inet.dataset.inet, { allow_internet: inet.dataset.allow !== "1" });
+          toast("Saved", "ok");
+        } catch (err) { toast(err.message, "error"); }
+        this.refresh();
+        return;
+      }
+      const add = e.target.closest("[data-add-ip]");
+      if (add) {
+        if (!S.settings) await loadSettings();
+        openDevice(null, { ip: add.dataset.addIp, mac: add.dataset.mac || "" });
+        return;
+      }
+      const open = e.target.closest("[data-dev]");
+      if (open) {
+        await PAGES.devices.load();
+        const d = S.devices.find((x) => x.id === open.dataset.dev);
+        if (d) openDevice(d);
+      }
+    };
+    await this.refresh();
+  },
+  async refresh() {
+    this.data = await api("GET", "/api/gateway");
+    this.render();
+  },
+  render() {
+    if (!this.data || !$("#gw-status")) return;
+    const { status, report, uplink, wan } = this.data;
+    const live = S.status.mode === "live";
+    const v = (x) => (live ? x : "—");
+    setHTML($("#gw-status"), `<div class="kv">
+      <span>Gateway</span><span>${serviceBadge(status)} <span class="muted small">${esc(status.detail || "")}</span></span>
+      <span>Uplink</span><span>${live ? `<span class="mono">${esc(wan.name)}</span> ${esc(wan.ip || "no address")}` : '<span class="muted">not checked</span>'}</span>
+      <span>Internet</span><span>${live ? uplinkBadge(uplink) : '<span class="muted">not checked</span>'}</span>
+      <span>Right now</span><span>${v(`↑ ${fmtRate(report.rate.up)} &nbsp; ↓ ${fmtRate(report.rate.down)}`)}</span>
+    </div>
+    ${live && !report.dynamic ? '<div class="muted small" style="margin-top:8px">This nftables version cannot count unlisted hosts individually; they are shown as one entry.</div>' : ""}`);
+    const t = report.daily[0] || { up: 0, down: 0, blocked: 0, active: 0 };
+    setHTML($("#gw-today"), `<div class="row" style="gap:28px">
+      <div><div class="stat">${v(fmtBytes(t.up))}</div><div class="muted">uploaded</div></div>
+      <div><div class="stat">${v(fmtBytes(t.down))}</div><div class="muted">downloaded</div></div>
+      <div><div class="stat">${v(t.blocked)}</div><div class="muted">blocked packets</div></div>
+      <div><div class="stat">${v(t.active)}</div><div class="muted">active devices</div></div></div>`);
+    $("#gw-since").textContent = live ? "totals since " + fmtTime(report.since) : "";
+
+    const q = this.filter.q.trim().toLowerCase();
+    const rows = report.rows.filter((r) => {
+      if (this.filter.active && !(r.up || r.down || r.blocked)) return false;
+      return !q || [r.label, r.ip, r.mac].some((x) => (x || "").toLowerCase().includes(q));
+    }).sort((a, b) => (b.today_up + b.today_down + b.today_blocked) - (a.today_up + a.today_down + a.today_blocked)
+      || (b.up + b.down) - (a.up + a.down) || ipNum(a.ip) - ipNum(b.ip));
+    setHTML($("#gw-usage"), `<div class="table-wrap"><table><thead><tr>
+        <th>Device</th><th>IP</th><th>Internet</th><th>Now ↑ / ↓</th><th>Today ↑ / ↓</th><th>Total ↑ / ↓</th>
+        <th title="packets dropped because internet access is not allowed">Blocked today / total</th><th>Last activity</th></tr></thead><tbody>
+      ${rows.length ? rows.map((r) => {
+        let name, access;
+        if (r.kind === "device") {
+          name = `<a href="javascript:void 0" data-dev="${esc(r.id)}">${esc(r.label)}</a>`;
+          access = `<button class="btn small ghost" data-inet="${esc(r.id)}" data-allow="${r.allow ? 1 : 0}" title="click to toggle">${r.allow
+            ? '<span style="color:var(--ok)">allowed</span>' : '<span style="color:var(--bad)">blocked</span>'}</button>`;
+        } else if (r.kind === "unlisted") {
+          name = `<span class="lvl-warn">unlisted host</span>${r.mac ? ` <span class="mono small muted">${esc(r.mac)}</span>` : ""}`;
+          access = r.now_listed ? '<span class="muted small">now in device list</span>'
+            : `<button class="btn small" data-add-ip="${esc(r.ip)}" data-mac="${esc(r.mac || "")}">Add as device</button>`;
+        } else {
+          name = `<span class="muted">${esc(r.label)}${r.kind === "deleted" ? " (deleted)" : ""}</span>`;
+          access = "";
+        }
+        const last = Math.max(r.last_active || 0, r.last_blocked || 0);
+        return `<tr><td>${name}</td><td class="mono">${esc(r.ip)}</td><td>${access}</td>
+          <td class="small">${v(r.rate.up || r.rate.down ? `${fmtRate(r.rate.up)} / ${fmtRate(r.rate.down)}` : "—")}</td>
+          <td class="small">${v(`${fmtBytes(r.today_up)} / ${fmtBytes(r.today_down)}`)}</td>
+          <td class="small">${v(`${fmtBytes(r.up)} / ${fmtBytes(r.down)}`)}</td>
+          <td class="small ${r.today_blocked ? "lvl-warn" : ""}">${v(`${r.today_blocked} / ${r.blocked}`)}</td>
+          <td class="small muted">${live && last ? ago(last) : "—"}</td></tr>`;
+      }).join("") : '<tr><td colspan="8" class="empty">Nothing to show.</td></tr>'}
+      </tbody></table></div>`);
+    setHTML($("#gw-daily"), `<div class="table-wrap"><table><thead><tr><th>Day</th><th>Uploaded</th><th>Downloaded</th><th>Blocked packets</th><th>Active devices</th></tr></thead><tbody>
+      ${report.daily.map((d) => `<tr><td>${esc(new Date(d.day + "T12:00:00").toLocaleDateString())}</td>
+        <td>${v(fmtBytes(d.up))}</td><td>${v(fmtBytes(d.down))}</td><td>${v(d.blocked)}</td><td>${v(d.active)}</td></tr>`).join("")}
+      </tbody></table></div>`);
   },
 };
 
@@ -1131,7 +1233,7 @@ PAGES.log = {
       <div class="toolbar">
         <input class="search" id="log-q" placeholder="Filter…" value="${esc(f.q)}">
         <select id="log-src" style="width:auto"><option value="">all sources</option>
-          ${["system", "config", "devices", "dhcp", "network", "wifi", "uplink", "update", "web"].map((s) => `<option ${f.source === s ? "selected" : ""}>${s}</option>`).join("")}</select>
+          ${["system", "config", "devices", "dhcp", "gateway", "network", "wifi", "uplink", "update", "web"].map((s) => `<option ${f.source === s ? "selected" : ""}>${s}</option>`).join("")}</select>
         <label class="row small"><input type="checkbox" id="log-debug" ${f.debug ? "checked" : ""}> show offers &amp; renewals</label>
         <span class="spacer"></span><span class="muted small">since server start, newest first</span>
       </div>
